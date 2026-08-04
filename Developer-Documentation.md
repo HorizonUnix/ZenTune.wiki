@@ -191,7 +191,7 @@ from zenmaster.smu import status_name
 results, rejected = apply("--tctl-temp=90 --stapm-limit=25000", family)
 ```
 
-Everything that used to be documented here, the MP1/RSMU mailbox protocol, per-family socket groups and command tables, the PCI-direct vs. ryzen_smu backend selection on Linux, PawnIO on Windows, and DirectHW/IOPCIBridge on macOS, now lives in the `zenmaster` package (a separate repo/CLAUDE.md). Read that project's own documentation before touching hardware-access code; ZenTune only consumes its public API (`zenmaster.apply`, `zenmaster.smu`, `zenmaster.hardware`, `zenmaster.runner`).
+Everything that used to be documented here, the MP1/RSMU mailbox protocol, per-family socket groups and command tables, the PCI-direct vs. ryzen_smu backend selection on Linux, PawnIO on Windows, and DirectHW/IOPCIBridge on macOS, now lives in the `zenmaster`. Read that project's own documentation before touching hardware-access code; ZenTune only consumes its public API (`zenmaster.apply`, `zenmaster.smu`, `zenmaster.hardware`, `zenmaster.runner`).
 
 `SMU_OK` / `SMU_FAILED` / etc. and `status_name()` also come from `zenmaster.smu`, used only for formatting here.
 
