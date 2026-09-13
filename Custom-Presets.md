@@ -1,501 +1,348 @@
 # Custom Presets
 
-The Custom Preset Editor lets you build your own power preset from scratch. Instead of using the four fixed built-in presets, you pick exactly which parameters to enable and what values to set them to. Saved presets appear alongside the built-in ones everywhere in the app.
+The Custom Preset Editor enables direct configuration of AMD System Management Unit (SMU) registers, CPU frequency bounds, Curve Optimizer offsets, NVIDIA GPU clock states, and Linux platform power subsystems. Saved custom profiles integrate throughout ZenTune alongside built-in presets for manual application, automated switching, and background re-application.
 
-This page covers both using the editor and what every parameter does. For the `config.ini` file (active preset, automations and app settings), see [[Configuration]].
-
----
-
-## Getting to the editor
-
-Open the **Custom Presets** tab (press `2`, or click it). The editor is the whole tab.
-
-**Requirements:** your CPU must be detected as `Amd_Apu` or `Amd_Desktop_Cpu`. On Intel or Unknown hardware the parameter sections are empty, since custom presets can't do anything useful without SMU support.
+For automated profile scheduling across power states, refer to [[Automations]]. For dynamic runtime power scaling, refer to [[Adaptive Mode]]. For daemon configuration keys, refer to [[Configuration]].
 
 ---
 
-## The interface
+## Editor Interface and Workflow
 
-The tab has two parts: a top bar for managing presets, and a scrolling list of collapsible parameter sections below it.
+Access the editor by selecting tab `2` in the ZenTune TUI or clicking **Custom Presets**.
 
-**Top bar**
+The editor requires hardware detected as `Amd_Apu` or `Amd_Desktop_Cpu`. On unsupported or non-AMD platforms, tuning sections remain disabled because SMU registers cannot be addressed.
 
-- **Saved Presets** - a dropdown of your saved custom presets. Picking one loads it into the editor.
-- **New preset name** - a text box for the name to save under. When you load a preset its name fills in here.
-- Four buttons:
+### Control Header
 
-| Button | What it does |
-|--------|--------------|
-| **Save** | Saves the current parameters under the name in the box. If you loaded a preset and changed the name, the old entry is replaced. You can't save with an empty name. |
-| **Apply** | Sends the current preset to the CPU right now (through the daemon). Blocked while Adaptive Mode is running - stop it in the Adaptive Mode tab first. |
-| **Duplicate** | Saves a copy under a new auto-numbered name, leaving the original untouched. |
-| **Delete** | Deletes the preset currently chosen in the Saved Presets dropdown (asks to confirm). |
+The upper toolbar provides preset lifecycle controls:
+- **Saved Presets**: Dropdown list of existing custom configurations. Selecting an entry populates all editor fields.
+- **New preset name**: Text input for the profile identifier. When loading an existing preset, its name appears here for editing.
+- **Action Buttons**:
+  - **Save**: Commits enabled fields to `custom.json`. If a currently loaded preset name is modified, the previous profile is replaced. Saving an active preset triggers immediate daemon re-application.
+  - **Apply**: Dispatches current values directly to the SMU via the daemon without writing to disk. Disabled while Adaptive Mode runs.
+  - **Duplicate**: Clones the current configuration into a new auto-incremented name (e.g., `Profile (2)`).
+  - **Delete**: Removes the active preset from disk. If the profile was assigned to active power modes or automation slots, ZenTune purges those references automatically.
 
-**Parameter sections**
+### Parameter Card Anatomy
 
-Below the top bar, parameters are grouped into collapsible sections such as **APU Temperature Tuning**, **APU Power Tuning**, **AMD Curve Optimiser** and so on. Click a section header (or focus it and press Enter) to expand or collapse it. Every section starts collapsed.
+Parameters appear within collapsible cards containing:
+- **Parameter Name and CLI Flag**: The descriptive label and corresponding backend flag.
+- **Toggle State**: When disabled, the parameter is omitted from the command string. When enabled, its value is packaged for dispatch.
+- **Numeric Field or Dropdown**: Entry box or selection menu clamped to verified hardware boundaries.
 
-Each parameter is a small card:
+---
 
+## Hardware Safety Constraints and Clamping Rules
+
+The editor enforces internal guardrails before generating SMU commands:
+
+1. **Range Clamping**: All inputs are clamped between strict minimum and maximum boundaries defined in `FIELD_DEFS` and `FIELD_DEFS_DT`.
+2. **Clock-Pair Consistency**: Six bidirectional clock pairs enforce relational limits (`min <= max`):
+   - `min_gfxclk` and `max_gfxclk` (iGPU Clock)
+   - `min_cpuclk` and `max_cpuclk` (CPU Clock)
+   - `min_fclk` and `max_fclk` (Infinity Fabric Clock)
+   - `min_socclk` and `max_socclk` (SoC Clock)
+   - `min_vcn` and `max_vcn` (Video Core Next Clock)
+   - `min_lclk` and `max_lclk` (Data Launch Clock)  
+   Incrementing a minimum above its corresponding maximum pulls the maximum upward. Decrementing a maximum below its minimum pulls the minimum downward.
+3. **Clock Range Ceilings**:
+   - Integrated GPU clocks (`min_gfxclk`, `max_gfxclk`) scale from 200 MHz up to 3400 MHz to support RDNA 3 and RDNA 3.5 architectures.
+   - CPU minimum clocks (`min_cpuclk`) scale up to 4200 MHz.
+   - Data Launch Clocks (`min_lclk`, `max_lclk`) scale up to 4200 MHz.
+4. **VID Voltage Encoding**: Static CPU core voltage (`--oc-volt`) is translated based on the processor architecture:
+   - **Raw mV Families** (`Medusa1`, `Medusa2`, `OlympicRidge`): Voltage passes directly in millivolts.
+   - **Modern Families** (Rembrandt, Phoenix, Hawk Point, Sonoma Valley, Strix Point, Strix Halo, Krackan Point, Raphael, Dragon Range, Granite Ridge, Fire Range): Encoded via `(voltage - 1125) / 5 + 1200`.
+   - **Legacy Families** (Pre-Rembrandt): Encoded via `round((1.55 - voltage / 1000) / 0.00625)`.
+5. **Static Overclocking Tokens**: On desktop processors (`Amd_Desktop_Cpu`), `--oc-clk` and `--oc-volt` tokens are emitted twice to cover both core complex dies (CCDs), followed by dual `--enable-oc` tokens. On APUs, single tokens are emitted.
+6. **CCD2 Visibility Guards**:
+   - On APUs, CCD2 fields activate only if the processor family is Dragon Range, Fire Range, Strix Halo, or Krackan Point, and the model name contains `Ryzen 9`, `395`, or `390`.
+   - On Desktop CPUs, CCD2 fields activate only when the model string contains `Ryzen 9` or `Ryzen Threadripper`.
+
+---
+
+## APU Parameter Reference (`Amd_Apu`)
+
+The APU interface exposes 32 distinct hardware parameters grouped by subsystem:
+
+### Temperature Limits
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Internal Scale |
+|---|---|---|---|---|---|---|---|---|
+| `tctl_temp` | APU Temp Limit | `--tctl-temp` | °C | 95 | 10 | 105 | 1 | Raw; also emits `--chtc-temp` |
+| `apu_skin_temp` | Skin Temp Limit | `--apu-skin-temp` | °C | 45 | 8 | 105 | 1 | Multiplied by 256 in SMU |
+
+- **`tctl_temp`**: Temperature threshold for thermal throttling. Also programs `--chtc-temp` (Composite Hysteresis Temperature Control) on modern APUs.
+- **`apu_skin_temp`**: Enclosure surface temperature threshold on equipped laptop chassis.
+
+### Power Limits
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Internal Scale |
+|---|---|---|---|---|---|---|---|---|
+| `stapm_limit` | STAPM Power Limit | `--stapm-limit` | W | 28 | 5 | 300 | 1 | Multiplied by 1000 (mW) |
+| `fast_limit` | Fast Power Limit | `--fast-limit` | W | 28 | 5 | 300 | 1 | Multiplied by 1000 (mW) |
+| `stapm_time` | Fast Boost Duration | `--stapm-time` | s | 64 | 2 | 1024 | 1 | Raw seconds |
+| `slow_limit` | Slow Power Limit | `--slow-limit` | W | 28 | 5 | 300 | 1 | Multiplied by 1000 (mW) |
+| `slow_time` | Slow Boost Duration | `--slow-time` | s | 128 | 2 | 1024 | 1 | Raw seconds |
+| `boost_profile` | AMD Boost Profile | `--_boost-profile` | Index | 0 | 0 | 2 | 1 | 0: Auto, 1: Power Saving, 2: Performance |
+
+- **`stapm_limit`**: Sustained Skin Temperature Aware Power Management ceiling averaged over the tracking period.
+- **`fast_limit`**: Short-term burst power limit for initial workload spikes.
+- **`stapm_time`**: Exponential time constant governing the fast boost window.
+- **`slow_limit`**: Intermediate sustained limit applied after fast boost expires.
+- **`slow_time`**: Duration allocated for the slow power window.
+- **`boost_profile`**: Internal SMU energy bias setting controlling boost responsiveness.
+
+### Voltage Regulator Current Limits
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Internal Scale |
+|---|---|---|---|---|---|---|---|---|
+| `vrm_current` | CPU TDC Limit | `--vrm-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+| `vrmmax_current` | CPU EDC Limit | `--vrmmax-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+| `vrmsoc_current` | SoC TDC Limit | `--vrmsoc-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+| `vrmsocmax_current` | SoC EDC Limit | `--vrmsocmax-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+| `vrmgfx_current` | GFX TDC Limit | `--vrmgfx-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+| `vrmgfxmax_current` | GFX EDC Limit | `--vrmgfxmax-current` | A | 64 | 8 | 300 | 1 | Multiplied by 1000 (mA) |
+
+- **`vrm_current` / `vrmmax_current`**: Sustained (TDC) and peak electrical (EDC) limits for the core voltage plane.
+- **`vrmsoc_current` / `vrmsocmax_current`**: Sustained and peak current limits for memory controller and fabric rails.
+- **`vrmgfx_current` / `vrmgfxmax_current`**: Sustained and peak current limits for integrated GPU execution units.
+
+### Integrated GPU Tuning
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step |
+|---|---|---|---|---|---|---|---|
+| `max_gfxclk` | Soft Maximum iGPU Clock | `--max-gfxclk` | MHz | 1000 | 400 | 3400 | 25 |
+| `min_gfxclk` | Soft Minimum iGPU Clock | `--min-gfxclk` | MHz | 400 | 200 | 3400 | 25 |
+| `gfx_clk` | iGPU Clock Target | `--gfx-clk` | MHz | 1000 | 200 | 4000 | 25 |
+
+- **`max_gfxclk` / `min_gfxclk`**: Operating bounds for dynamic graphics frequency scaling.
+- **`gfx_clk`**: Fixed boost frequency target applied directly to supported APU generations.
+
+### Curve Optimizer and PBO
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step |
+|---|---|---|---|---|---|---|---|
+| `pbo_scalar` | PBO Scalar | `--pbo-scalar` | Multiplier | 1 | 1 | 10 | 1 |
+| `coall` | All Core Offset | `--set-coall` | Offset | 0 | -50 | 30 | 1 |
+| `cogfx` | iGPU Offset | `--set-cogfx` | Offset | 0 | -50 | 30 | 1 |
+| `co_ccd1_core1..12` | CCD1 Per-Core CO | `--set-coper` | Offset | 0 | -50 | 30 | 1 |
+| `co_ccd2_core1..12` | CCD2 Per-Core CO | `--set-coper` | Offset | 0 | -50 | 30 | 1 |
+
+- **`pbo_scalar`**: Multiplier expanding FIT (Failure In Time) voltage limits for Precision Boost Overdrive.
+- **`coall` / `cogfx`**: Voltage/frequency curve offsets across all CPU cores or the iGPU. Negative offsets reduce voltage per frequency bin.
+- **`co_ccd1_core*` / `co_ccd2_core*`**: Granular voltage offsets programmed per physical core via packed `ccd:core:offset` tokens.
+
+### Soft Clock Limits
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step |
+|---|---|---|---|---|---|---|---|
+| `max_cpuclk` / `min_cpuclk` | CPU Core Frequency Bounds | `--max-cpuclk` / `--min-cpuclk` | MHz | 3200 / 400 | 400 | 4200 | 25 |
+| `max_fclk` / `min_fclk` | Infinity Fabric Frequency Bounds | `--max-fclk-frequency` / `--min-fclk-frequency` | MHz | 1600 / 400 | 400 | 2000 | 25 |
+| `max_socclk` / `min_socclk` | SoC Frequency Bounds | `--max-socclk-frequency` / `--min-socclk-frequency` | MHz | 1600 / 400 | 400 | 2000 | 25 |
+| `max_vcn` / `min_vcn` | Video Core Next Frequency Bounds | `--max-vcn` / `--min-vcn` | MHz | 1200 / 400 | 400 | 2000 | 25 |
+| `max_lclk` / `min_lclk` | Data Launch Frequency Bounds | `--max-lclk` / `--min-lclk` | MHz | 1600 / 400 | 400 | 4200 | 25 |
+
+---
+
+## Desktop Parameter Reference (`Amd_Desktop_Cpu`)
+
+Desktop platforms replace mobile STAPM and VRM current registers with socket-level limits:
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Internal Scale |
+|---|---|---|---|---|---|---|---|---|
+| `tctl_temp` | Thermal Limit | `--tctl-temp` | °C | 85 | 10 | 95 | 1 | Raw °C |
+| `ppt_limit` | PPT Limit | `--ppt-limit` | W | 140 | 8 | 300 | 1 | Multiplied by 1000 (mW) |
+| `tdc_limit` | TDC Limit | `--tdc-limit` | A | 160 | 8 | 900 | 25 | Multiplied by 1000 (mA) |
+| `edc_limit` | EDC Limit | `--edc-limit` | A | 160 | 8 | 900 | 25 | Multiplied by 1000 (mA) |
+| `pbo_scalar` | PBO Scalar | `--pbo-scalar` | Multiplier | 1 | 1 | 10 | 1 | Scaled x100 |
+| `coall` | All Core Offset | `--set-coall` | Offset | 0 | -50 | 30 | 1 | 20-bit or HSMP margin |
+| `cogfx` | iGPU Offset | `--set-cogfx` | Offset | 0 | -50 | 30 | 1 | 20-bit or HSMP margin |
+| `co_ccd1_core1..8`| CCD1 Cores 1..8 | `--set-coper` | Offset | 0 | -50 | 30 | 1 | Packed `ccd:core:val` |
+| `co_ccd2_core1..8`| CCD2 Cores 1..8 | `--set-coper` | Offset | 0 | -50 | 30 | 1 | On dual-CCD desktop parts |
+
+- **`ppt_limit`**: Total power delivered through the processor socket.
+- **`tdc_limit`**: Motherboard VRM current capability under continuous thermal load.
+- **`edc_limit`**: Peak transient current limit available for brief spikes.
+
+---
+
+## Shared Overclocking, NVIDIA GPU, and System Settings
+
+These sections appear on both APU and desktop platforms when supporting hardware is present.
+
+### AMD Ryzen Static Overclocking
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Notes |
+|---|---|---|---|---|---|---|---|---|
+| `oc_clk` | CPU Clocks | `--oc-clk` | MHz | 3200 | 400 | 8000 | 25 | Overrides dynamic boost; triggers `--enable-oc` |
+| `oc_volt` | CPU VID | `--oc-volt` | mV | 1200 | 512 | 1450 | 25 | Architecture-specific voltage formula |
+
+### NVIDIA Discrete GPU Controls (via NVML)
+
+ZenTune interfaces directly with `libnvidia-ml.so.1` using `ctypes`, bypassing external shell invocations:
+
+| Key | Label | CLI Argument | Unit | Default | Min | Max | Step | Notes |
+|---|---|---|---|---|---|---|---|---|
+| `nv_max_clk` | Max GPU Clock | `--_nv` | MHz | 4000 | 400 | 4000 | 5 | `=4000` resets lock; `<4000` locks frequency |
+| `nv_core_offset` | GPU Core Offset | `--_nv` | MHz | 0 | -1000 | 4000 | 5 | Modern `_ClockOffset` struct or legacy fallback |
+| `nv_mem_offset` | GPU Memory Offset | `--_nv` | MHz | 0 | -1000 | 4000 | 5 | Modern `_ClockOffset` struct or legacy fallback |
+| `nv_power_limit` | GPU Power Limit | `--_nv` | W | 0 | 0 | 700 | 1 | Converted from W to mW; dynamic NVML range query |
+
+- **Clock Offsets**: The runner attempts `nvmlDeviceSetClockOffsets` first using the modern `_ClockOffset` structure (`OFFSET_V1`). If unsupported, it falls back to `nvmlDeviceSetGpcClkVfOffset` and `nvmlDeviceSetMemClkVfOffset`.
+- **Power Limit**: Input values in Watts are multiplied by 1000 for `nvmlDeviceSetPowerManagementLimit`.
+
+### Linux System Power and Platform Controls
+
+These settings interface with Linux kernel sysfs nodes and system services. They are omitted on macOS.
+
+| Key | Label | CLI Argument | Choices | Path / Interface |
+|---|---|---|---|---|
+| `power_profile` | Power Profile | `--sys-power-profile` | 0: Power Saver, 1: Balanced, 2: Performance | PPD / TuneD / ACPI sysfs |
+| `epp` | Energy Performance Preference | `--sys-epp` | 0: Power, 1: Balance Power, 2: Balance Performance, 3: Performance | `/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference` |
+| `cpu_boost` | CPU Turbo Boost | `--sys-cpu-boost` | 0: Disabled, 1: Enabled | `/sys/devices/system/cpu/cpufreq/boost` |
+| `asus_mode` | ASUS Performance Mode | `--sys-asus-mode` | 0: Silent, 1: Balanced, 2: Turbo | `throttle_thermal_policy` via `asus-wmi` |
+| `asus_gpu_eco` | ASUS GPU Eco | `--sys-asus-eco` | 0: dGPU On, 1: dGPU Off (Eco) | `dgpu_disable` via `asus-wmi` |
+| `asus_gpu_mux` | ASUS GPU MUX | `--sys-asus-mux` | 0: dGPU Ultimate, 1: Optimus Hybrid | `gpu_mux_mode` via `asus-wmi` (Reboot required) |
+| `ccd_affinity` | CCD Affinity | `--sys-ccd-affinity` | 0: All Cores, 1: CCD1 Only, 2: CCD2 Only | `AllowedCPUs` on `user.slice` |
+
+#### Power Profile Backend Prioritization
+
+ZenTune uses a strict three-tier evaluation order when applying `--sys-power-profile`:
+
+1. **Priority 1: `ppd` (`power-profiles-daemon` or `tuned-ppd`)**  
+   If `power-profiles-daemon` or the `tuned-ppd` compatibility bridge is running, ZenTune communicates directly via `powerprofilesctl` or system D-Bus. This prevents desktop environments (GNOME, KDE) from conflicting with kernel writes.
+2. **Priority 2: `tuned` (`TuneD`)**  
+   If TuneD is active without PPD emulation, ZenTune invokes `tuned-adm profile` mapping to `powersave`, `balanced`, or `throughput-performance`.
+3. **Priority 3: `sysfs` (Direct Kernel ACPI Interface)**  
+   If neither daemon is running, ZenTune writes `low-power`, `balanced`, or `performance` directly to `/sys/firmware/acpi/platform_profile`.
+
+ZenTune applies a **0.5s settling delay** after profile changes across all backends to allow firmware thermal policies to stabilize.
+
+#### ASUS Hardware Safeguards
+- **Eco Mode Driver Check**: Disabling the discrete GPU is rejected if active display drivers (`nvidia_drm` or `amdgpu`) hold open references, preventing kernel panics. When re-enabling the dGPU, ZenTune waits a 50ms settling delay before triggering a PCI rescan (`/sys/bus/pci/rescan`).
+- **MUX Isolation**: Switching GPU Eco mode is blocked while MUX is set to dGPU Ultimate. Switching MUX mode is blocked while GPU Eco has the dGPU powered down.
+
+---
+
+## JSON Serialization Schema (`custom.json`)
+
+Custom presets are stored at `ZenTune/Assets/custom.json`. Each entry is serialized as a JSON object within an array. To avoid namespace collisions, internal preset keys append the suffix `_custom_preset`, which the UI strips for display.
+
+```json
+[
+  {
+    "name": "Gaming_custom_preset",
+    "tctl_temp": {
+      "enabled": true,
+      "value": 90
+    },
+    "stapm_limit": {
+      "enabled": true,
+      "value": 45
+    },
+    "fast_limit": {
+      "enabled": true,
+      "value": 54
+    },
+    "stapm_time": {
+      "enabled": false,
+      "value": 64
+    },
+    "coall": {
+      "enabled": true,
+      "value": -20
+    },
+    "epp": {
+      "enabled": true,
+      "value": 3
+    },
+    "cpu_boost": {
+      "enabled": true,
+      "value": 1
+    }
+  }
+]
 ```
-APU Temp Limit
-The temperature limit at which the APU starts throttling.
-[ ●--]  90  °C
+
+---
+
+## Preset Backup and Restore (`zentune_backup.json`)
+
+ZenTune includes full preset archive export and import via `Assets/tuning/backup.py`. The interface is accessible through the **Settings** tab (`7`).
+
+### Archive File Format
+
+The backup file defaults to `~/zentune_backup.json` and bundles both custom and adaptive presets:
+
+```json
+{
+  "format": "ZenTune Preset Backup",
+  "version": 1,
+  "created_utc": "2026-09-13T14:35:00.000000+00:00",
+  "custom_presets": [
+    {
+      "name": "Silent_Work_custom_preset",
+      "stapm_limit": { "enabled": true, "value": 15 },
+      "epp": { "enabled": true, "value": 0 }
+    }
+  ],
+  "adaptive_presets": {
+    "Daily_Adaptive": {
+      "max_temp": 90,
+      "power": 30,
+      "co_max": 25,
+      "igpu_min": 400,
+      "igpu_max": 1800,
+      "min_cpu_clk": 1500,
+      "enable_co": true,
+      "enable_igpu": true,
+      "enable_asus": false,
+      "asus_mode": 1,
+      "enable_nvidia": false,
+      "nv_max_clk": 4000,
+      "nv_core_offset": 0,
+      "nv_mem_offset": 0,
+      "nv_power_limit": 0
+    }
+  }
+}
 ```
 
-- A bold **label** and a muted **description**.
-- A **toggle switch** on the left. Off means the parameter is disabled and won't be sent to the CPU; on means it's included when you Save or Apply.
-- A **value box** (a number you type) with its unit, or a **dropdown** for parameters that are a choice between named options. The box/dropdown is greyed out until you switch the parameter on.
+### Import Modes
+- **Merge (`merge=True`)**: Merges imported presets into existing profiles. If an incoming profile shares an identical name with an existing preset, the incoming preset overwrites the existing profile (`custom[name] = preset`). Non-conflicting existing profiles are preserved.
+- **Overwrite (`merge=False`)**: Replaces local `custom.json` and `adaptive.json` files entirely with archive contents.
+- **Atomic File Operations**: Imports and exports use temporary files with atomic directory replacement (`cfg.atomic_write`) to prevent file corruption during sudden system shutdowns.
 
 ---
 
-## Using the editor
+## ZenMaster SMU Execution and Mailbox Protocol
 
-- **Enable a parameter**: flip its toggle switch on. The value box next to it becomes editable.
-- **Set a value**: click the box, type a number, press Enter. The value is clamped to the parameter's min/max on commit, so you can't set something out of range. For choice parameters, pick from the dropdown.
-- **Clock pairs**: for min/max pairs (like min/max iGPU clock), the editor keeps them consistent - raising the min above the max pulls the max up, and vice versa.
-- **Apply without saving**: press **Apply** to test values on the fly. Nothing is written to disk.
-- **Save for later**: type a name, press **Save**. The preset now shows up in the Premade-style lists, the Automations slots, and the Saved Presets dropdown.
+When an applied custom preset dispatches hardware commands, `runner.py` tokenizes arguments using `shlex.split()` and splits them into distinct buckets:
+- `nvidia_tokens`: Parsed directly by the NVML loader.
+- `system_tokens`: Handled by `platformctl.py`.
+- `smu_tokens`: Transmitted to `zenmaster.apply`.
 
----
+### Non-Positive Value Safety Guard
+For all SMU parameters other than Curve Optimizer arguments (`set-coall`, `set-coper`, `set-cogfx`), any argument parsed with a non-positive integer (`value <= 0`) is automatically clamped to `--{name}=0` before transmission to avoid undefined hardware behavior.
 
-## Saving, loading and managing presets
+### Mailbox Routing Architecture
 
-### Saving
+ZenMaster evaluates the detected processor family to route commands to the appropriate hardware mailbox:
+- **HSMP (High-Speed Management Port)**: Used on EPYC server, Ryzen Threadripper, and specialized mobile platforms.
+- **MP1 Mailbox**: The primary SMU message interface for client desktop and mobile APUs.
+- **RSMU Mailbox**: Auxiliary SMU interface handling secondary power domains.
 
-Type a name in **New preset name** and press **Save**. If you'd loaded an existing preset and changed the name, the old entry is replaced by the new name. Saving with no enabled parameters produces an empty preset, so enable at least one parameter first.
+### Return Status Codes
 
-If the preset you save is currently active (the selected Power preset, or sitting in an Automations slot), the daemon reloads and re-applies it immediately - you don't have to select it again.
+Each command executed against an SMU mailbox returns an explicit hardware status byte:
 
-### Loading
+| Return Code | Enumeration Name | Meaning | ZenTune Handling |
+|---|---|---|---|
+| `0x01` | `SMU_OK` | Command accepted and executed by firmware. | Logged as success in command panel. |
+| `0xFF` | `SMU_FAILED` | Firmware rejected command or parameter value. | Marked as failed; flags `any_rejected = True`. |
+| `0xFE` | `SMU_UNKNOWN_CMD` | Opcode undefined on this processor family. | Logged as unknown; skips parameter. |
+| `0xFD` | `SMU_REJECTED_PREREQ` | Prerequisite condition unmet (e.g., OC mode disabled). | Rejection reported in Status tab. |
+| `0xFC` | `SMU_REJECTED_BUSY` | Mailbox busy or command timed out. | Logged as busy; safe retry possible. |
 
-Pick a preset from the **Saved Presets** dropdown. Its parameters and name load into the editor, replacing whatever was there.
-
-### Duplicating
-
-Press **Duplicate** to save a copy under a new auto-generated name (for example `MyPreset (2)`). The original is left as-is. Handy for making a small variation without overwriting a known-good preset.
-
-### Deleting
-
-Select a preset in the dropdown and press **Delete**, then confirm. If the deleted preset was active in Power or in an Automations slot, those references are cleared automatically and the daemon reloads. After deleting, the editor resets to a fresh blank preset.
-
----
-
-## How custom presets interact with other features
-
-When you apply a custom preset, it behaves the same as a built-in preset: it can be the active preset, sit in Automations slots, and be re-applied by the Reapply loop.
-
-If you save changes to a custom preset that's currently active, the daemon automatically reloads and re-applies it.
-
-If you delete a custom preset that's active, the reference is cleared and any Automations slots using it are emptied.
-
----
-
-## Parameter reference
-
-Every section, every field, what it does and what range it accepts.
-
-Section availability depends on your CPU. If a parameter's SMU command isn't in the command table for your CPU family, the parameter is hidden, and a section with nothing left in it disappears entirely. The section titles below are exactly the ones shown on the collapsible headers.
-
-### Sections on APUs
-
-#### APU Temperature Tuning
-
-**APU Temp Limit** (`--tctl-temp`)
-Range: 10 - 105 °C
-
-The temperature limit at which the APU starts throttling. When the CPU die temperature (Tctl) exceeds this value, the CPU begins reducing clocks to bring the temperature back down. Setting this lower reduces heat at the cost of performance. Setting it higher lets the CPU run warmer.
-
-On APUs, this also sets `--chtc-temp` to the same value automatically. CHTC is the composite thermal control temperature used by newer APU families.
-
----
-
-**Skin Temp Limit** (`--apu-skin-temp`)
-Range: 8 - 105 °C
-
-The laptop chassis temperature limit. If the external surface of the laptop exceeds this, the CPU throttles. Only relevant on laptops with skin temperature sensors (most modern ones have them). On desktops or systems without the sensor, enabling this has no effect.
-
-Setting it lower forces throttling before the CPU gets hot, which helps if your laptop chassis runs uncomfortably warm.
-
----
-
-#### APU Power Tuning
-
-**STAPM Power Limit** (`--stapm-limit`)
-Range: 5 - 300 W
-
-STAPM stands for Skin Temperature Aware Power Management. This is the sustained long-term power limit: the average power the CPU is allowed to use over the STAPM time window. Once the CPU has used more than this average over time, it backs down.
-
-This is the main number that determines how much power your CPU uses over the long run. Lower means less heat and power draw, higher means more sustained performance.
-
----
-
-**Fast Power Limit** (`--fast-limit`)
-Range: 5 - 300 W
-
-The short-duration burst power limit. The CPU can exceed STAPM up to this limit for a limited time (controlled by Fast Boost Duration). After that burst window, it comes back down toward the STAPM limit.
-
-On systems with AMD SmartShift (AMD CPU plus AMD dGPU), this controls the total power shared between the CPU and the dGPU.
-
-Set this higher than STAPM to give the CPU burst headroom.
-
----
-
-**Fast Boost Duration** (`--stapm-time`)
-Range: 2 - 1024 s
-
-How long the CPU is allowed to run at the Fast Power Limit before the STAPM time-averaging kicks in and pulls it back down. Higher values give a longer burst window.
-
----
-
-**Slow Power Limit** (`--slow-limit`)
-Range: 5 - 300 W
-
-An intermediate power limit between Fast and STAPM. After the CPU leaves the fast burst window, it's allowed to run at this limit until the Slow Boost Duration expires, then it has to come down toward STAPM.
-
-On SmartShift platforms, this also controls the total shared power budget.
-
----
-
-**Slow Boost Duration** (`--slow-time`)
-Range: 2 - 1024 s
-
-How long the CPU can stay at the Slow Power Limit.
-
----
-
-**AMD Boost Profile** (`--max-performance` / `--power-saving`)
-Choices: Auto, Power Saving, Performance
-
-A hidden profile that AMD defines. It adjusts internal boost behaviour, mainly boost delay.
-
-- Auto: let the CPU decide based on power state
-- Power Saving: lower boost, better efficiency
-- Performance: higher boost, more aggressive clocks
-
----
-
-#### APU VRM Tuning
-
-These six parameters control how much current the CPU's voltage regulators are allowed to deliver. If your system is hitting VRM limits rather than thermal limits, raising these can help. If your VRM runs hot, lowering them protects it.
-
-All values are in amps. Internally they're sent to the SMU in milliamps (the editor multiplies by 1000 for you).
-
----
-
-**CPU TDC Limit** (`--vrm-current`)
-Range: 8 - 300 A
-
-TDC means Thermal Design Current, the sustained current limit for the CPU VRM rail. The CPU can't draw more than this continuously.
-
----
-
-**CPU EDC Limit** (`--vrmmax-current`)
-Range: 8 - 300 A
-
-EDC means Electrical Design Current, the peak current limit. The CPU can briefly spike above TDC up to this limit.
-
----
-
-**SoC TDC Limit** (`--vrmsoc-current`)
-Range: 8 - 300 A
-
-Sustained current limit for the SoC rail, which powers the memory controller, PCIe and other platform logic.
-
----
-
-**SoC EDC Limit** (`--vrmsocmax-current`)
-Range: 8 - 300 A
-
-Peak current limit for the SoC rail.
-
----
-
-**GFX TDC Limit** (`--vrmgfx-current`)
-Range: 8 - 300 A
-
-Sustained current limit for the iGPU VRM rail.
-
----
-
-**GFX EDC Limit** (`--vrmgfxmax-current`)
-Range: 8 - 300 A
-
-Peak current limit for the iGPU VRM rail.
-
----
-
-#### iGPU Tuning
-
-These affect the integrated GPU clock targets. They're soft limits: they influence what the driver targets but may not be the hard ceiling in every situation.
-
----
-
-**Max iGPU Clock** (`--max-gfxclk`)
-Range: 400 - 2000 MHz
-
-The maximum clock the iGPU will target. Useful for capping GPU power draw or heat.
-
----
-
-**Min iGPU Clock** (`--min-gfxclk`)
-Range: 400 - 2000 MHz
-
-The minimum clock the iGPU will target. Setting this above the hardware idle floor keeps the iGPU at a higher base frequency, which can reduce stutter in some workloads at the cost of idle power.
-
----
-
-**iGPU Clock** (`--gfx-clk`)
-Range: 200 - 4000 MHz
-
-Sets a static boost clock target for the iGPU. Unlike the soft min/max clocks, this directly sets the boost target; reverting back to normal requires either a system reboot or a suspend/resume cycle. Available on some CPU families (mainly Renoir-era), so check if it shows up for your CPU.
-
----
-
-#### AMD Curve Optimiser
-
-Curve Optimiser adjusts the voltage/frequency curve to either reduce voltage for the same frequency (negative offset, better efficiency) or increase it (positive offset, more stability headroom). The changes persist until the next boot unless re-applied.
-
-**Support:** not all CPU families support CO, and on some that do it's limited to certain SKUs.
-
----
-
-**All Core CO** (`--set-coall`)
-Range: -50 to +30
-
-Adjusts the Curve Optimiser for all CPU cores at once. Negative values lower voltage (better efficiency, cooler, longer battery life). Positive values raise voltage (better stability).
-
-Start conservative: try -5 or -10 and test stability. Aggressive negative offsets can cause crashes under load.
-
----
-
-**iGPU CO** (`--set-cogfx`)
-Range: -50 to +30
-
-Same concept but for the iGPU. Adjusts the voltage curve for the integrated graphics.
-
----
-
-**PBO Scalar** (`--pbo-scalar`)
-Range: 1 - 10
-
-Precision Boost Overdrive scalar. Controls how aggressively PBO lets the CPU boost above base. Value 1 is essentially default, value 10 gives maximum headroom. This interacts with your thermal and power limits: if those are already set high, raising the scalar may not add much.
-
----
-
-#### AMD Per-Core Curve Optimiser
-
-Per-core Curve Optimiser. Same concept as All Core CO but applied to individual cores on CCD1 and CCD2.
-
-Range: -50 to +30 per core.
-
-CCD2 fields only appear if your CPU has a second CCD (typically Ryzen 9 parts with large core counts like the 5900X, 6900HX or 7945HX).
-
-Each core can be tuned independently. Some cores tolerate more aggressive negative offsets than others. Finding the per-core optimal values takes time and stability testing, so start with small steps.
-
----
-
-#### APU Soft Clock Limit Tuning
-
-These set the minimum and maximum soft clock targets for various subsystems. They're enforced by the SMU but the driver may override them under some conditions. They're for tuning, not hard caps.
-
-For each pair, setting the min above the max automatically raises the max to match, and lowering the max below the min pulls the min down.
-
----
-
-**Max CPU Clock** (`--max-cpuclk`)
-Range: 400 - 4200 MHz
-
-**Min CPU Clock** (`--min-cpuclk`)
-Range: 400 - 2000 MHz
-
-CPU core clock soft limits.
-
----
-
-**Max / Min Fclk** (`--max-fclk-frequency` / `--min-fclk-frequency`)
-Range: 400 - 2000 MHz
-
-Infinity Fabric clock limits. Fclk is the interconnect between CPU, memory controller and iGPU. Higher Fclk improves memory bandwidth and latency. Most CPUs top out around 1600 to 2000 MHz; going higher can cause instability.
-
----
-
-**Max / Min SoC Clock** (`--max-socclk-frequency` / `--min-socclk-frequency`)
-Range: 400 - 2000 MHz
-
-SoC clock limits. The SoC clock feeds the memory controller and display outputs.
-
----
-
-**Max / Min VCN Clock** (`--max-vcn` / `--min-vcn`)
-Range: 400 - 2000 MHz
-
-Video Core Next clock limits. VCN handles hardware video encoding and decoding.
-
----
-
-**Max / Min Data Clock** (`--max-lclk` / `--min-lclk`)
-Range: 400 - 4200 MHz (max), 400 - 2000 MHz (min)
-
-Data Launch Clock limits. LCLK is used by the PCIe subsystem and internal data paths.
-
----
-
-#### AMD Ryzen CPU Tuning
-
-Static overclocking parameters. Use with caution, these can cause instability if set wrong.
-
----
-
-**CPU Clocks** (`--oc-clk`)
-Range: 400 - 8000 MHz
-
-Sets a static CPU core clock. When this is enabled, the CPU stops using its boost algorithm and runs at this fixed frequency. Enabling it also enables `--enable-oc` automatically.
-
----
-
-**CPU VID** (`--oc-volt`)
-Range: 512 - 1450 mV
-
-Sets the CPU core voltage. The encoding differs between older and newer families:
-- Older families (pre-Rembrandt) use the VID formula `(1.55 - voltage) / 0.00625`
-- Newer families (Rembrandt and up) use `(voltage - 1125) / 5 + 1200`
-
-The editor handles this conversion internally: you enter the voltage in millivolts and it encodes the right value for your CPU family.
-
----
-
-#### NVIDIA GPU Tuning
-
-This section only appears if an NVIDIA GPU is detected via NVML (`libnvidia-ml.so.1`), the same driver library `nvidia-smi` itself uses. These parameters control an NVIDIA discrete GPU directly through NVML, no `nvidia-smi` subprocess involved.
-
----
-
-**Max GPU Clock**
-Range: 400 - 4000 MHz
-
-Sets the maximum clock for the NVIDIA GPU. Setting it to exactly 4000 MHz resets the clock limit to stock (`nvmlDeviceResetGpuLockedClocks`). Anything lower locks the clock to that value (`nvmlDeviceSetGpuLockedClocks`).
-
----
-
-**GPU Core Offset**
-Range: -1000 to +4000 MHz
-
-Offset applied to the NVIDIA GPU's core clock. Positive values overclock, negative values underclock (useful for cutting power or heat).
-
----
-
-**GPU Mem Offset**
-Range: -1000 to +4000 MHz
-
-Offset applied to the NVIDIA GPU's VRAM clock.
-
----
-
-**GPU Power Limit**
-Range: 0 - 700 W
-
-Caps the NVIDIA GPU's power draw via `nvmlDeviceSetPowerManagementLimit`. `0` leaves the power limit untouched, only values above `0` are sent.
-
----
-
-#### System
-
-**Linux only.** Every field here reads or writes a Linux-specific interface (`/sys` sysfs attributes, `asus-wmi`, systemd), so the whole section is hidden on macOS. Each field within it only appears if the matching capability is detected on your machine, and the whole section is hidden when none are available.
-
----
-
-**Power Profile**
-Choices: Power Saver / Balanced / Performance
-
-Sets the system power profile, the Linux equivalent of the Windows power mode in the original UXTU. The daemon writes `/sys/firmware/acpi/platform_profile` (if your firmware only offers `quiet`, Power Saver maps to it automatically). When the ACPI interface is missing it falls back to `powerprofilesctl` (power-profiles-daemon, or tuned-ppd on Fedora 41 and later), and finally to `tuned-adm profile powersave|balanced|throughput-performance` on systems that only run tuned. In practice this works on any distro with kernel 5.17+ and supporting firmware, or with power-profiles-daemon or tuned installed.
-
-**TLP users:** TLP works alongside this setting, but if `PLATFORM_PROFILE_ON_AC` / `PLATFORM_PROFILE_ON_BAT` are set in `/etc/tlp.conf`, TLP re-applies its own profile on every AC/battery change and will override the preset. The daemon detects this and logs a warning; comment those options out if you want ZenTune to manage the profile. TLP itself is not used as a backend, since it has no Power Saver/Balanced/Performance concept, only AC/BAT setting groups. On TLP systems the kernel `platform_profile` interface is used directly.
-
----
-
-**ASUS Performance Mode**
-Choices: Silent / Balanced / Turbo
-
-Sets the ASUS fan and thermal mode, the same modes as Armoury Crate or G-Helper, via the in-kernel `asus-wmi` driver (`throttle_thermal_policy`, or the `asus-armoury` firmware-attributes interface on kernel 6.8+). Only shown on ASUS laptops.
-
----
-
-**ASUS GPU Eco**
-Choices: dGPU On / dGPU Off (Eco)
-
-Powers the discrete GPU off (Eco) or back on, via the `asus-wmi` driver's `dgpu_disable`, the same switch as Armoury Crate's Eco mode. Only shown on ASUS laptops with a dGPU. Two safety guards apply (the same ones G-Helper uses):
-- Refused while the dGPU driver (`nvidia_drm` or `amdgpu`) is active. Disabling it then would hot-remove a GPU that's in use, which can crash the kernel. Close anything using the dGPU first.
-- Refused while the MUX is in dGPU (Ultimate) mode. The dGPU is the only display output in that state, so turning it off would black-screen the system.
-
-When re-enabling the dGPU, a PCI bus rescan is triggered so it reappears without a reboot.
-
----
-
-**ASUS GPU MUX**
-Choices: dGPU (Ultimate) / Optimus (Hybrid)
-
-Switches the display MUX between dGPU-direct (Ultimate: lower latency, more battery drain) and Optimus hybrid mode, via `gpu_mux_mode`. Only shown on ASUS laptops with a MUX. **Takes effect after a reboot.** Refused while GPU Eco has the dGPU powered off, because the firmware rejects MUX changes in that state.
-
----
-
-**CCD Affinity**
-Choices: All Cores / CCD1 Only / CCD2 Only
-
-Pins user applications to one CCD using systemd (`AllowedCPUs` on `user.slice`). CCDs are detected from the CPU's L3 cache topology, so this only appears on dual-CCD CPUs. The classic use: on X3D chips, keep games on the V-Cache CCD. System services and the daemon itself are unaffected. "All Cores" removes the restriction.
-
----
-
-### Sections on desktop CPUs
-
-Desktop CPUs use a different set of parameters. The editor shows different fields depending on whether your CPU is `Amd_Desktop_Cpu` or `Amd_Apu`.
-
----
-
-#### CPU Temperature Tuning
-
-**CPU Temp Limit** (`--tctl-temp`)
-Range: 10 - 95 °C
-
-Hard throttle temperature for the CPU. When the die temperature exceeds this, the CPU immediately reduces clocks. Default is typically 85 to 90 °C for desktop CPUs.
-
----
-
-#### CPU Power Tuning
-
-**PPT Limit** (`--ppt-limit`)
-Range: 8 - 300 W
-
-Package Power Tracking limit, the total power the CPU package is allowed to draw. This is the primary power limit on desktop CPUs.
-
----
-
-**TDC Limit** (`--tdc-limit`)
-Range: 8 - 900 A
-
-Thermal Design Current, the sustained current limit.
-
----
-
-**EDC Limit** (`--edc-limit`)
-Range: 8 - 900 A
-
-Electrical Design Current, the peak current limit.
-
----
-
-#### AMD Precision Boost Overdrive
-
-Same as the APU Curve Optimiser section: All Core CO, iGPU CO and PBO Scalar. The descriptions above apply.
-
----
-
-#### AMD Per-Core Curve Optimiser
-
-Same as the APU per-core CO section. CCD2 fields appear for dual-CCD parts like Ryzen 9.
-
----
-
-#### AMD Ryzen CPU Tuning, NVIDIA GPU Tuning and System
-
-Same parameters as the APU CPU Tuning, NVIDIA GPU and System sections above. As on APUs, each section only appears when the relevant hardware support is detected (NVML for the GPU section, a power-profile interface / ASUS WMI / dual CCD for System).
+Results format in the TUI command output as:  
+`--stapm-limit [MP1 0x1A] = 28000 -> OK`

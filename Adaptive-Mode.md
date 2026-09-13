@@ -1,105 +1,187 @@
 # Adaptive Mode
 
 > [!NOTE]
-> **Adaptive Mode is Linux only.** On macOS the Adaptive tab and its Settings toggle are hidden automatically; everything else in ZenTune (presets, Custom Preset Editor, Automations) works the same on both platforms.
+> **Adaptive Mode is Linux only (not supported on macOS).** On macOS, the Adaptive tab and associated configuration options are disabled because real-time SMU telemetry loops require direct Linux kernel sysfs and `/dev/cpu/*/msr` interfaces. All static preset and automation features remain cross-platform.
 
-Adaptive Mode tunes the CPU while it runs instead of applying one fixed preset. It polls temperature and load a few times a second and nudges the power limit up or down to keep the chip as fast as it can be without going over the temperature you set. It can also tune the Curve Optimiser, the iGPU clocks, the ASUS power profile and an NVIDIA dGPU at the same time.
+Adaptive Mode is a real-time, closed-loop power and frequency scaling engine. Instead of enforcing static wattage and frequency boundaries, Adaptive Mode continuously reads processor temperature, core utilization, memory frequency, and GPU load, calculating dynamic power targets multiple times per second. The algorithm increases compute throughput during heavy workloads while constraining package power when approaching thermal limits.
 
-Ported from the Adaptive Mode in the original Universal x86 Tuning Utility, so the behaviour matches what Windows users are used to.
-
-For fixed presets, see [[Custom Presets]]. For the `config.ini` keys, see [[Configuration]].
+For static power profiles, refer to [[Custom Presets]]. For event-driven profile switching based on AC power status, refer to [[Automations]]. For daemon configuration keys, refer to [[Configuration]].
 
 ---
 
-## Getting to the tab
+## Editor Interface and Preset Controls
 
-Open the **Adaptive** tab (press `3`, or click it).
+Open tab `3` in the ZenTune TUI or click **Adaptive**.
 
-**Requirements:** your CPU must be detected as `Amd_Apu` or `Amd_Desktop_Cpu`. The Curve Optimiser and iGPU sections only do anything on hardware that supports them; the iGPU section is skipped on desktop CPUs without an integrated GPU. The ASUS and NVIDIA sections only appear when an ASUS laptop or an NVIDIA dGPU is detected.
+The interface requires platform detection as `Amd_Apu` or `Amd_Desktop_Cpu`. Auxiliary sections (iGPU overdrive, ASUS platform profiles, NVIDIA discrete GPU controls) activate only when supporting hardware components are detected.
 
----
-
-## The interface
-
-The tab works like the Custom Preset editor: a top bar for managing presets, and collapsible sections of settings below it.
-
-**Top bar**
-
-- **Saved Presets** - a dropdown of your saved adaptive presets. Picking one loads it.
-- **New preset name** - the name to save under.
-- Four buttons:
-
-| Button | What it does |
-|--------|--------------|
-| **Save** | Saves the current settings under the name in the box. If Adaptive Mode is already running that preset, the new values are applied live. |
-| **Duplicate** | Saves a copy under a new auto-numbered name, leaving the original untouched. |
-| **Delete** | Deletes the preset chosen in the dropdown (asks to confirm). If you delete the running preset, Adaptive Mode stops. |
-| **Start** | Starts Adaptive Mode with the current settings. The button turns into **Stop** while it runs. |
-
-You need a preset selected or a name entered before you can start.
+### Header Controls
+- **Saved Presets**: Dropdown selector of configured adaptive profiles.
+- **New preset name**: Text entry field designating the profile label.
+- **Save**: Writes parameters to `adaptive.json`. If the modified profile is currently active, values update live without restarting the background thread.
+- **Duplicate**: Clones the current configuration under an auto-incremented name.
+- **Delete**: Removes the selected preset from disk. Deleting an active profile halts Adaptive Mode.
+- **Start / Stop**: Toggles the background execution thread within the daemon.
 
 ---
 
-## Settings
+## Parameter Reference and Default Values
 
-### Basic Adaptive Mode Settings
+Adaptive Mode configuration options are organized into four functional groups:
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| **Polling Rate** | `2` s | How often Adaptive Mode reads sensors and adjusts, in seconds. Clamped to 1-8. |
-| **Max Temperature Limit** | `85` °C | The temperature Adaptive Mode aims to stay under. It backs off the power limit as the CPU approaches this. |
-| **Max Power Limit** | `28` W | The highest power limit Adaptive Mode is allowed to set. It ramps up toward this when there's thermal headroom and load to use it. |
-| **Curve Optimiser** | off | Enables adaptive all-core Curve Optimiser tuning. |
-| **Max Curve Optimiser Limit** | `30` | The largest negative Curve Optimiser offset Adaptive Mode is allowed to set when the toggle above is on. |
+### Primary Adaptive Settings
+
+| Parameter | Key | Default | Raw Range | TUI Slider Limit | Function |
+|---|---|---|---|---|---|
+| **Polling Rate** | `interval` | `2.0` s | `1` – `8` s | `1` – `8` s | Frequency of telemetry evaluation and SMU dispatch cycles. |
+| **Max Temperature Limit** | `max_temp` | `95` °C | `10` – `105` °C | `10` – `105` °C | Hard thermal ceiling (default 95°C). Package power decrements as temperatures approach this limit. |
+| **Max Power Limit** | `power` | `28` W | `5` – `300` W | `8` – `300` W | Upper power boundary allowed during sustained load. |
+| **Curve Optimiser** | `enable_co` | `off` | boolean | boolean | Toggles real-time Curve Optimizer voltage curve scaling. |
+| **Max Curve Optimiser Limit** | `co_max` | `30` | `0` – `55` | `0` – `50` | Maximum negative all-core Curve Optimizer offset applied under load. |
 
 ### Turbo Boost Overdrive iGPU Settings
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| **Turbo Boost Overdrive iGPU** | off | Enables adaptive iGPU clock tuning. |
-| **Maximum iGPU Clock Limit** | `2000` MHz | The highest iGPU clock Adaptive Mode is allowed to set. |
-| **Minimum iGPU Clock Limit** | `400` MHz | The lowest iGPU clock Adaptive Mode is allowed to set. |
-| **Minimum CPU Clock Limit** | `1200` MHz | When the CPU clock drops below this, Adaptive Mode starts throttling the iGPU clock to hand power back to the cores. |
+These settings control dynamic graphics frequency scaling on APU architectures with integrated graphics:
 
-### ASUS Power Profile
+| Parameter | Key | Default | Raw Range | TUI Slider Limit | Function |
+|---|---|---|---|---|---|
+| **Turbo Boost Overdrive iGPU** | `enable_igpu` | `off` | boolean | boolean | Enables dynamic iGPU clock adjustments based on execution load. |
+| **Maximum iGPU Clock Limit** | `igpu_max` | `1900` MHz | `400` – `3400` MHz | `200` – `3400` MHz | Upper clock bound for integrated graphics cores (default 1900 MHz). |
+| **Minimum iGPU Clock Limit** | `igpu_min` | `400` MHz | `200` – `3400` MHz | `200` – `3400` MHz | Base clock floor preventing graphics under-frequency stutter. |
+| **Minimum CPU Clock Limit** | `min_cpu_clk` | `1500` MHz | `400` – `4200` MHz | `1000` – `4000` MHz | Core frequency floor below which iGPU clocks throttle to prioritize CPU compute (default 1500 MHz). |
 
-Only shown on ASUS laptops.
+### ASUS Platform Profile
 
-| Setting | Description |
-|---------|-------------|
-| **ASUS Power Profile** | When on, Adaptive Mode keeps the chosen ASUS profile applied. |
-| **ASUS Performance Mode** | Silent, Balanced or Turbo. |
+Visible exclusively on ASUS mobile hardware supporting `asus-wmi`:
 
-### NVIDIA GPU Tuning
+| Parameter | Key | Default | Choices | Function |
+|---|---|---|---|---|
+| **ASUS Power Profile** | `enable_asus` | `off` | boolean | Locks the selected ASUS thermal profile during execution. |
+| **ASUS Performance Mode** | `asus_mode` | `1` (Balanced) | `0`: Silent, `1`: Balanced, `2`: Turbo | Thermal policy enforced via `throttle_thermal_policy`. |
 
-Only shown when an NVIDIA dGPU is present.
+### NVIDIA Discrete GPU Tuning
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| **NVIDIA GPU Tuning** | off | When on, Adaptive Mode keeps the GPU clock settings below applied. |
-| **Max GPU Clock** | `4000` MHz | The maximum point on the GPU's frequency/voltage curve. Lowering this below the rated boost clock undervolts the GPU; raise the core offset to claw the lost clock back. Set it to the slider maximum to reset. |
-| **GPU Core Offset** | `0` MHz | Clock offset for the GPU core. |
-| **GPU Mem Offset** | `0` MHz | Clock offset for the GPU VRAM. |
+Visible exclusively when an NVIDIA discrete GPU is detected via NVML:
 
----
+| Parameter | Key | Default | Raw Range | TUI Slider Limit | Function |
+|---|---|---|---|---|---|
+| **NVIDIA GPU Tuning** | `enable_nvidia` | `off` | boolean | boolean | Enforces static GPU clock offsets and power caps during execution. |
+| **Max GPU Clock** | `nv_max_clk` | `4000` MHz | `400` – `4000` MHz | `400` – `4000` MHz | Frequency lock ceiling (`=4000` resets lock; `<4000` locks frequency). |
+| **GPU Core Offset** | `nv_core_offset` | `0` MHz | `-1000` – `4000` MHz | `-500` – `2000` MHz | Direct core clock offset applied via NVML. |
+| **GPU Mem Offset** | `nv_mem_offset` | `0` MHz | `-1000` – `4000` MHz | `-500` – `2000` MHz | Direct VRAM clock offset applied via NVML. |
+| **GPU Power Limit** | `nv_power_limit` | `0` W | `0` – `700` W | *(Manual/config)* | Discrete GPU power envelope. `0` maintains factory default. |
 
-## How it works
-
-Each polling tick the daemon reads the sensors and decides what to apply:
-
-- **Power limit.** It compares CPU load and temperature against your limits and moves the power limit in small steps - up when there's headroom and the cores are busy, down as the temperature gets close to the limit. For the first couple of ticks it runs a short warm-up at a slightly lower floor so it settles instead of overshooting.
-- **Curve Optimiser** (if enabled) is tuned toward your Max Curve Optimiser Limit based on load.
-- **iGPU clocks** (if Turbo Boost Overdrive iGPU is enabled) are adjusted between your min and max, and pulled back when the CPU clock falls below the Minimum CPU Clock Limit.
-- **ASUS profile** and **NVIDIA clocks** (if enabled) are re-applied every tick, so a desktop environment or driver can't quietly undo them.
-
-While Adaptive Mode runs, the reapply loop and the AC/battery [[Automations|automations]] monitor pause, and applying a preset by hand from the Premade or Custom tabs is blocked - stop Adaptive Mode first. Stopping it reverts to your saved preset.
+> [!NOTE]
+> **TUI Slider Limits vs Raw Custom Preset Limits**: While raw preset JSON configurations and SMU registers accept wider limits (e.g. power limits down to 5 W, Curve Optimizer offsets up to -55, CPU clock floors between 400 and 4200 MHz, and NVIDIA offsets between -1000 and +4000 MHz), the Textual TUI (`adaptiveView.py`) constrains interactive sliders to conservative bounds (power: 8–300 W, co_max: 0–50, min_cpu_clk: 1000–4000 MHz, nv_core_offset / nv_mem_offset: -500 to +2000 MHz) to prevent system instability from extreme manual inputs.
 
 ---
 
-## Starting automatically
+## Dynamic State Machine and Control Algorithms
 
-Turn on **Auto start adaptive mode** in the **Settings** tab (`7`) to have the daemon start your saved adaptive preset on its own every time the service starts, including after a reboot.
+The Adaptive Mode loop operates inside `daemon/adaptive.py` and `engine/adaptive.py`. Each polling tick gathers system metrics (`cpu_temp`, `cpu_load`, `igpu_load`, `igpu_clk`, `mem_clk`, `cpu_clk`) and applies four coordinated control stages.
 
-With that setting off, Adaptive Mode still survives a **daemon restart** while the machine stays up (a crash, or Restart from the Settings tab) - it picks up where it left off. It does **not** come back after a full **reboot** unless auto-start is on.
+```
+                      ┌───────────────────────────┐
+                      │    Telemetry Sampling     │
+                      │ Temp, Load, Clocks, Power │
+                      └─────────────┬─────────────┘
+                                    │
+         ┌──────────────────────────┼──────────────────────────┐
+         ▼                          ▼                          ▼
+┌──────────────────┐       ┌──────────────────┐       ┌──────────────────┐
+│Power Limit Ramp  │       │Curve Optimizer   │       │iGPU Overdrive    │
+│2-Tick Warmup     │       │Load < 5%: 0      │       │Mem >= 550 MHz    │
+│8W Floor          │       │Load > 80%: co_max│       │CPU > min_cpu_clk │
+│1W Deadband       │       │Clamp: max 55     │       │15 MHz Deadband   │
+└──────────────────┘       └──────────────────┘       └──────────────────┘
+```
 
-The selected preset and the polling rate are stored in `config.ini` under `[Adaptive]`; the preset values themselves live in `adaptive.json`. See [[Configuration]].
+### 1. Power Limit Ramp (`update_power_limit`)
+- **Initial Warm-up Phase (`state.tick < 2`)**:  
+  During the first two polling cycles, the engine runs three incremental test steps setting the power floor to `preset.power - 5 W`. This stabilizes voltage rails and allows initial thermal capacitance to settle without aggressive overshoot.
+- **Standard Phase Floor**:  
+  After the warm-up cycles complete, the engine enforces a hard operational floor of **8 W**. The power target cannot decrement below this boundary regardless of thermal readings.
+- **Thermal Decrement**:  
+  When observed temperature reaches within 2°C of the ceiling (`temp >= max_temp - 2`), power limits reduce by **2 W** per evaluation cycle.
+- **Load-Based Headroom Increment**:  
+  When processor load exceeds 10% (`load > 10`) and core temperatures maintain at least 5°C of headroom (`temp <= max_temp - 5`), power limits increase by **2 W** up to `preset.power`.
+- **Hysteresis Deadband**:  
+  SMU commands are emitted only if the calculated power target differs by **at least 1 W** from the currently active limit, eliminating continuous bus traffic.
+- **Register Generation**:  
+  - **APU**: Writes `--tctl-temp`, `--chtc-temp`, `--apu-skin-temp`, `--stapm-limit`, `--fast-limit`, `--stapm-time=64`, `--slow-limit`, `--slow-time=128`, and sets VRM current limits to 300 A (`300000 mA`).
+  - **Desktop**: Writes `--tctl-temp`, `--ppt-limit`, and programs TDC/EDC to `int(tdp * 1.33)`.
+
+### 2. Dynamic Curve Optimizer Scaling (`curve_optimiser`)
+- **Idle Protection (`load < 5%`)**: Offsets reset immediately to `0`. This eliminates instability, core dropouts, and WHEA errors when cores enter low-power C-states.
+- **Peak Compute (`load > 80%`)**: The engine applies the full configured negative offset (`co_max`), maximizing sustained clocks under all-core workloads.
+- **Dynamic Intermediate Range (`10% <= load <= 80%`)**: Offsets adjust in increments of 1 if CPU load shifts by more than 10% relative to the prior evaluation tick.
+- **Hard Safety Ceiling**: Regardless of configuration, negative offsets are clamped at a maximum boundary of **55**.
+
+### 3. Integrated GPU Dynamic Overdrive (`update_igpu_clock`)
+Dynamic graphics adjustments evaluate short (2-sample) and long (8-sample) load windows against platform safety conditions:
+- **Prerequisites**: Dynamic clock increases require `temp <= max_temp`, memory controller clock `mem_clk >= 550 MHz`, and core frequency `cpu_clk > min_cpu_clk`.
+- **Stepped Acceleration (`igpu_load > 92%`)**:
+  - Current clock < 25% of `igpu_max` (`max_clock / 4`): +75 MHz step.
+  - Current clock < 33% of `igpu_max` (`max_clock / 3`): +50 MHz step.
+  - Current clock < 50% of `igpu_max` (`max_clock / 2`): +35 MHz step.
+  - Current clock < 75% of `igpu_max` (`max_clock / 1.33`): +25 MHz step.
+  - Current clock >= 75% of `igpu_max`: +25 MHz step.
+- **Thermal and Core Priority Throttling**:  
+  If temperature exceeds `max_temp` or CPU core clocks fall below `min_cpu_clk`, the engine reduces iGPU frequency in steps of 25 MHz or 50 MHz. This diverts shared electrical and thermal budgets back to CPU compute cores.
+- **Deadband**: Updates require an absolute difference of at least **15 MHz** before dispatching SMU frequency tokens.
+
+---
+
+## Runtime Safety, Concurrency, and System Recovery
+
+### Session Locking
+When Adaptive Mode initializes, the daemon creates a runtime marker file at `{RUNTIME_DIR}/zentune_adaptive` (typically `/run/zentune_adaptive` or `/run/user/<uid>/zentune_adaptive`). This marker establishes an exclusive session lock across client instances. Stopping the service removes the file cleanly.
+
+### Loop Concurrency Management
+While Adaptive Mode runs:
+- The **Periodic Reapply Loop** is paused.
+- The **Power-State Monitor** (AC/Battery transitions) is paused.
+- Manual preset dispatch from the Premade and Custom tabs is locked.
+
+### Suspend and Resume Handling
+When the host system wakes from suspend-to-RAM or hibernation, the daemon detects the elapsed timer divergence. Adaptive Mode pauses all hardware adjustments for **5.0 seconds** (`_POST_SUSPEND_WAIT_S`). This settling window ensures that voltage regulators, kernel ACPI drivers, and platform power supplies reach steady state before issuing SMU commands.
+
+### Clean Teardown
+Halting Adaptive Mode cleanly unlinks the session lock, terminates telemetry worker threads, and restores the base static configuration saved under `[User] Mode` via `_cmd_apply_saved`.
+
+---
+
+## Configuration Storage and Persistence
+
+Adaptive Mode configuration is split across two storage locations:
+
+### Preset Data (`adaptive.json`)
+Preset parameters are stored in `ZenTune/Assets/adaptive.json`:
+
+```json
+{
+  "Gaming_Adaptive": {
+    "max_temp": 95,
+    "power": 35,
+    "co_max": 25,
+    "igpu_min": 400,
+    "igpu_max": 1900,
+    "min_cpu_clk": 1500,
+    "enable_co": true,
+    "enable_igpu": true,
+    "enable_asus": false,
+    "asus_mode": 1,
+    "enable_nvidia": false,
+    "nv_max_clk": 4000,
+    "nv_core_offset": 0,
+    "nv_mem_offset": 0,
+    "nv_power_limit": 0
+  }
+}
+```
+
+### Daemon Settings (`config.ini`)
+The `[Adaptive]` and `[Settings]` sections in `config.ini` govern runtime behavior:
+- `[Adaptive] preset`: Name of the active adaptive preset stored in `adaptive.json`.
+- `[Adaptive] interval`: Telemetry sample rate in seconds (`1` – `8`).
+- `[Settings] AutoStartAdaptive`: When set to `1`, the daemon resumes Adaptive Mode automatically upon service initialization and system boot. If set to `0`, Adaptive Mode does not start automatically after a cold reboot, but recovers automatically across unexpected daemon process restarts via the session lock.

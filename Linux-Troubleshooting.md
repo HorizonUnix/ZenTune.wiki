@@ -1,530 +1,313 @@
 # Linux Troubleshooting
 
-Check the daemon logs before anything else - they usually tell you what's wrong. This page is Linux-specific; for macOS, see [[macOS Troubleshooting]] instead.
+When troubleshooting unexpected behavior in ZenTune, review the background daemon journal logs first. The daemon logs every preset change, privilege transition, hardware capability probe, and SMU communication attempt.
 
 ---
 
-## Reading the daemon logs
+## 1. Inspecting daemon journal logs
+
+Because the daemon runs under systemd as a simple service, inspect output via `journalctl`:
 
 ```bash
 journalctl -u zentune.service -n 100 --no-pager
 ```
 
-For a live stream:
+To follow live operational events:
 ```bash
 journalctl -u zentune.service -f
 ```
 
-Every preset apply is logged with its trigger:
+Every preset execution logs its originating trigger and parameter receipt:
 
 ```
 Applied preset 'Eco' (power source changed from AC to battery).
 Applied preset 'Gaming' (selected in the app).
-Applied preset 'Balance' (restoring saved settings at startup).
+Applied preset 'Balanced' (restoring saved settings at startup).
 ```
 
-For more detail, enable debug logging (toggle **Debug** in Settings, or edit config directly):
+### Enabling verbose debug logging
+
+For detailed debug tracing (including sysfs writes, Polkit command strings, and raw SMU arguments), configure `debug = 1` in `config.ini`:
+
 ```ini
-# Assets/config.ini
+# /opt/zentune/src/Assets/config.ini
 [Settings]
 debug = 1
 ```
 
-Then restart the daemon:
-```bash
-sudo systemctl restart zentune.service
-```
-
----
-
-## Daemon issues
-
-### Daemon is not running / TUI says "Not running"
-
-**With systemd** - try starting it:
-```bash
-sudo systemctl enable --now zentune.service
-```
-
-Check the status:
-```bash
-systemctl status zentune.service
-```
-
-Full logs:
-```bash
-journalctl -u zentune.service -n 50 --no-pager
-```
-
-**Without systemd** - start the daemon by hand (needs root):
-```bash
-sudo /opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
-```
-
-| Log message | Fix |
-|--------------------------|-----|
-| `ryzen_smu kernel module is not installed` | Secure Boot is on and ryzen_smu is missing - install it, see [[Linux Installation]] §2 |
-| `ryzen_smu version X.X.X is too old` | Update ryzen_smu, same guide |
-| `ryzen_smu is installed but not signed for Secure Boot` | Enroll the signing key, see the Secure Boot section below |
-| `ryzen_smu is installed but not loaded` | Run `sudo modprobe ryzen_smu` then restart the service |
-| `Secure Boot disabled, using PCI direct access backend.` | Normal startup message, no action needed |
-| `Secure Boot is off, so ZenMaster uses PCI direct access, but the PCI config space is not writable.` | Run as root, and check that kernel lockdown is off |
-| `Another daemon instance is already running (lock: /run/zentune_daemon.lock).` | A previous daemon instance is still running. Kill it: `sudo pkill -f daemon.py` |
-| `Cannot bind IPC socket ipc:///run/zentune.sock:` | The socket may be stale or held by another process. Run `sudo rm /run/zentune.sock` then restart the service |
-| `Cannot remove stale socket /run/zentune.sock:` | Permission problem on the socket file. Run `sudo rm /run/zentune.sock` then restart the service |
-
-### "Version mismatch" warning on startup
-
-Usually happens after an update where the daemon wasn't restarted. Fix:
+Apply the updated configuration by restarting the service:
 
 ```bash
 sudo systemctl restart zentune.service
-```
-
-Without systemd, kill the daemon process and start it again:
-
-```bash
-sudo pkill -f daemon.py
-sudo /opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
+# Or with run0:
+run0 systemctl restart zentune.service
 ```
 
 ---
 
-### Daemon starts but exits immediately
+## 2. Privilege elevation & Polkit troubleshooting
 
-Check logs. If you see `Cannot bind IPC socket` or `Cannot remove stale socket`:
+ZenTune supports two elevation backends on Linux: standard `sudo` and systemd `run0` (backed by Polkit). Misconfigurations in elevation tooling prevent service registration, custom preset execution, and venv maintenance.
 
+### 2.1 Polkit authorization cancelled or prompt missing
+
+When configured to use `run0`, ZenTune executes commands via:
 ```bash
-sudo rm /run/zentune.sock
-sudo systemctl restart zentune.service
+run0 --background= --pipe <command>
 ```
 
-Python tracebacks mean something is broken in the install. Quickest fix:
+- **Cancellation keywords**: If an authorization prompt is closed, denied, or dismissed, ZenTune parses stdout and stderr for rejection tokens (`cancel`, `denied`, `not authorized`, `dismiss`, `closed`). ZenTune flags `was_auth_cancelled() = True` and gracefully halts without raising unhandled exceptions.
+- **Missing authentication agent**: In minimal desktop environments or standalone window managers / Wayland compositors (Hyprland, Sway, i3, bspwm, dwm, river), a Polkit authentication agent is often absent from the user session. When no agent is active, `run0` cannot display an interactive password prompt and immediately rejects the authorization request.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/HorizonUnix/ZenTune/main/install.sh | bash
-```
+**Remediation:**
+1. Install and start a graphical Polkit agent in your window manager startup configuration:
+   - GNOME / Wayland: `/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1`
+   - LXQt / Lightweight: `lxpolkit &`
+   - MATE: `/usr/lib/mate-polkit/mate-polkit &`
+   - KDE Plasma: `/usr/lib/polkit-kde-authentication-agent-1 &`
+2. Alternatively, switch ZenTune to `sudo`:
+   - Within the TUI: Open **Settings** (`7`) -> **Privilege escalation tool** -> choose `sudo`.
+   - Manually via config: Edit `/opt/zentune/src/Assets/config.ini`:
+     ```ini
+     [Settings]
+     privilegetool = sudo
+     ```
+
+### 2.2 Sudo password rejection or timeout
+
+When `PrivilegeTool = sudo`, ZenTune displays `SudoModal` to capture credentials, running `sudo -S -p "" -v` in a worker thread.
+- If the password fails, ZenTune checks for `incorrect`, `denied`, or `password` in output and signals credential rejection.
+- If your account lacks entries in `/etc/sudoers` or the `sudo` group (or `wheel` group on RHEL/Fedora/Arch), use `run0` or add your user to the administrative group:
+  ```bash
+  sudo usermod -aG wheel "$USER"   # Fedora / Arch
+  sudo usermod -aG sudo "$USER"    # Debian / Ubuntu
+  ```
 
 ---
 
-### Service keeps restarting / flapping
+## 3. Power profile backend prioritization & settling delays
 
-The unit has `Restart=on-failure`, `RestartSec=5`. Check logs to see why it's crashing, the fix depends on the error.
+ZenTune coordinates with Linux kernel power scaling subsystems. It does not blindly write sysfs nodes when active platform daemons are managing hardware state.
 
-To stop the restart loop and see daemon output directly:
-```bash
-sudo systemctl stop zentune.service  # or kill it however your init handles it
-sudo /opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
-```
+### 3.1 Critical backend prioritization order
 
----
+`platformctl.py` evaluates power profile backends using a strict priority ladder:
 
-### TUI can't connect after the daemon is running
+1. **Priority 1: `ppd` (`power-profiles-daemon`)**
+   - Verified via `powerprofilesctl get`, `systemctl is-active --quiet power-profiles-daemon`, or D-Bus query to `net.hadess.PowerProfiles` via `busctl`.
+   - Profiles mapped: `power-saver`, `balanced`, `performance`.
+2. **Priority 2: `tuned` (`TuneD`)**
+   - Verified via `tuned-adm active` confirming `Current active profile:`.
+   - Profiles mapped: `powersave`, `balanced`, `throughput-performance`.
+3. **Priority 3: `sysfs` (Direct ACPI `platform_profile`)**
+   - Verified via existence of `/sys/firmware/acpi/platform_profile`.
+   - Profiles mapped: `low-power`, `balanced`, `performance`.
+4. **Fallback: `none`**
+   - Neither daemons nor kernel ACPI platform profile nodes exist.
 
-Check the socket exists:
-```bash
-ls -la /run/zentune.sock
-```
+**Detection logic and conflict arbitration**: In `platformctl.py`, `get_power_profile_backend()` evaluates `is_tuned_active()` first; if TuneD is active, `tuned` is selected. The `is_ppd_active()` check yields (`return False`) when TuneD is running to prevent race conditions with TuneD's D-Bus emulation interface. When TuneD is not active, ZenTune routes profile commands through native `ppd`. Direct ACPI `sysfs` writes are used only on systems where neither daemon is running.
 
-If it's missing, the daemon isn't fully started yet. Wait a few seconds.
+**Why this order matters**: Daemons such as `power-profiles-daemon` and `TuneD` maintain internal state machines linked to desktop environments (GNOME/KDE) or system tuning profiles. If ZenTune wrote directly to `/sys/firmware/acpi/platform_profile` while a daemon was managing hardware state, the daemon would detect external modification and overwrite the profile. ZenTune therefore coordinates through the active platform daemon first, using direct ACPI sysfs only on systems where no daemon is active.
 
-If it exists but the TUI still can't connect, check permissions. Should be world-writable (daemon sets 666 on it at startup):
-```bash
-stat /run/zentune.sock
-```
+### 3.2 Settling delays
 
-For macOS, see [[macOS Troubleshooting]].
+Hardware embedded controllers require time to negotiate power limits and clock states:
 
----
+- **Power profile settling delay**: A mandatory 500 ms delay (`0.5s`) is enforced after every profile change across `ppd`, `tuned`, and raw `sysfs`. This blocks race conditions between profile selection and subsequent SMU limit adjustments.
+- **PPD performance fallback**: If `performance` is rejected by `ppd` (for example, on battery power on firmware that disallows performance mode while discharging), ZenTune falls back to `balanced` and waits an additional 500 ms.
+- **ASUS dGPU rescan delay**: When re-enabling an ASUS discrete GPU (`set_asus_eco(0)`), a 50 ms settling delay occurs before writing `1` to `/sys/bus/pci/rescan`.
+- **Post-suspend stabilization delay**: In `loops.py`, `_POST_SUSPEND_WAIT_S = 5.0` enforces a 5.0-second pause after system resume before reapplying profiles. A 3.0-second cooldown rate-limits SMU profile applications.
 
-## ryzen_smu issues (Linux, Secure Boot only)
+### 3.3 TLP conflict detection
 
-> [!NOTE]
-> ryzen_smu is only needed when Secure Boot is on. With Secure Boot off, the daemon uses PCI direct access and none of this applies. On macOS, the equivalent backend is DirectHW or the kext-free IOPCIBridge path, see [[macOS Troubleshooting]].
+If TLP is installed, it periodically enforces platform profiles on AC/battery events:
 
-### ryzen_smu is not installed
-
-Daemon starts but logs `ryzen_smu kernel module is not installed` and presets don't apply. See [[Linux Installation]] §2 for full per-distro steps.
-
-Quick version:
-```bash
-# Install build dependencies first (this example is Debian/Ubuntu)
-sudo apt install cmake gcc g++ dkms openssl
-
-# Build and install
-git clone https://github.com/amkillam/ryzen_smu
-cd ryzen_smu
-sudo make dkms-install
-sudo modprobe ryzen_smu
-```
+- ZenTune scans `/etc/tlp.conf` and `/etc/tlp.d/*.conf` for active keys: `PLATFORM_PROFILE_ON_AC` and `PLATFORM_PROFILE_ON_BAT`.
+- When present, ZenTune issues a warning receipt:
+  ```
+  [!] TLP sets PLATFORM_PROFILE_ON_AC/BAT and will override this on power changes. Comment those out in /etc/tlp.conf to let ZenTune manage it
+  ```
+- **Remediation**: Open `/etc/tlp.conf` in an editor, comment out those two directives with a `#`, and restart TLP (`sudo systemctl restart tlp`).
 
 ---
 
-### ryzen_smu version is too old
+## 4. CPU Energy Performance Preference (EPP) and Boost
 
-Minimum is `0.1.7`. Check:
-```bash
-cat /sys/kernel/ryzen_smu_drv/drv_version
-```
+### 4.1 EPP configuration (`--sys-epp`)
 
-To update:
-```bash
-cd ryzen_smu    # your existing clone, or clone it fresh
-git pull
-sudo make dkms-uninstall   # remove the old version from DKMS
-sudo make dkms-install     # install the new version
-sudo modprobe -r ryzen_smu
-sudo modprobe ryzen_smu
-```
+ZenTune manages CPU Energy Performance Preference across all available cores:
+- Sysfs targets: `/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference` (or `/sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference`).
+- Values: `power`, `balance_power`, `balance_performance`, `performance`.
+- **Driver requirement**: EPP requires the `amd-pstate-epp` driver (or `amd-pstate` in active mode). If the legacy `acpi-cpufreq` driver is loaded, EPP nodes are absent from `/sys`.
+- Inspect active driver:
+  ```bash
+  cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver
+  ```
+  If `acpi-cpufreq` is active, add `amd_pstate=active` to your kernel boot parameters in `/etc/default/grub` to enable EPP nodes.
 
----
+### 4.2 CPU Turbo Boost (`--sys-cpu-boost`)
 
-### modprobe fails with "Operation not permitted"
-
-Secure Boot is on and the module isn't signed. See the [Secure Boot section](#secure-boot-issues-linux) below.
+ZenTune toggles processor boost via `/sys/devices/system/cpu/cpufreq/boost`:
+- Value `1`: Boost enabled.
+- Value `0`: Boost disabled (locks frequencies to base clock ceiling).
+- If this sysfs file does not exist, your loaded kernel governor does not support global boost arbitration.
 
 ---
 
-### modprobe fails with "Module ryzen_smu not found"
+## 5. ASUS WMI platform controls & safety refusals
 
-Module isn't installed for the running kernel. Common causes: kernel updated and DKMS didn't rebuild, headers missing, or installed for a different kernel.
+ZenTune integrates with `asus-nb-wmi` and `asus-armoury` sysfs trees on supported ASUS gaming laptops (ROG / TUF / Zephyrus / Flow).
 
-Check DKMS status:
-```bash
-sudo dkms status
-```
+### 5.1 Throttle Thermal Policy
 
-`ryzen_smu/X.X.X: added` but not `installed` means you need to force a rebuild:
-```bash
-sudo dkms install ryzen_smu/$(sudo dkms status | grep ryzen_smu | cut -d, -f1 | cut -d/ -f2)
-```
+Controls fan curves and acoustic/thermal profiles via:
+- `/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy` (or `/sys/class/firmware-attributes/asus-armoury/attributes/throttle_thermal_policy/current_value`).
+- Values: Silent = `2`, Balanced = `0`, Turbo = `1`.
 
-Or just reinstall from source:
-```bash
-cd ryzen_smu
-sudo make dkms-uninstall
-sudo make dkms-install
-sudo modprobe ryzen_smu
-```
+### 5.2 GPU Eco Mode refusals (`dgpu_disable`)
 
----
+Eco mode cuts power to the discrete graphics processor. ZenTune enforces two critical safety refusals:
 
-### ryzen_smu loads but /sys/kernel/ryzen_smu_drv/ is missing or empty
+1. **Refusal: Active dGPU DRM driver**
+   - ZenTune inspects `/sys/module/nvidia_drm/refcnt`. If refcnt > 0 (indicating active Xorg or Wayland client references), ZenTune refuses the operation.
+   - For AMD dGPUs, ZenTune verifies that the discrete PCI device is bound to `amdgpu` and suspended (`runtime_status == "suspended"`). If active, the operation is refused.
+   - **Reason**: Disabling a graphics card while display server buffers or compute processes are mapped causes immediate kernel crashes or desktop freezes.
+2. **Refusal: MUX in Ultimate mode**
+   - If the hardware display multiplexer is set to Ultimate mode (`gpu_mux_mode == 0`), the internal display panel is wired directly to the dGPU. Disabling the dGPU in Ultimate mode results in an immediate black screen.
+   - ZenTune halts and returns a refusal message until MUX is set to Optimus/Hybrid mode and the machine is rebooted.
 
-```bash
-sudo modprobe -r ryzen_smu
-sudo modprobe ryzen_smu
-dmesg | tail -20
-```
+### 5.3 GPU MUX Mode refusals (`gpu_mux_mode`)
 
-Check `dmesg` for module errors. If the directory is empty after loading, your CPU may not be supported by the installed version of ryzen_smu.
+- Values: `0` = dGPU (Ultimate), `1` = Optimus (Hybrid).
+- **Refusal: dGPU disabled in Eco mode**: ZenTune refuses to enable Ultimate mode if `dgpu_disable == 1`. The dGPU must be powered on before switching MUX routing.
+- **Reboot required**: Setting MUX modes does not take effect immediately; ZenTune appends `[!] reboot required to take effect`.
 
 ---
 
-## Secure Boot issues (Linux)
+## 6. CCD core affinity (Dual-CCD Ryzen)
 
-### Module won't load with Secure Boot enabled
+On multi-CCD desktop processors (Ryzen 9 7900X, 7950X, 7950X3D, 9900X, 9950X), ZenTune manages task placement across L3 cache complexes:
 
-Secure Boot on means the kernel only loads signed modules. Enroll the DKMS signing key:
-
-```bash
-mokutil --sb-state
-```
-
-**Enroll the key:**
-```bash
-sudo mokutil --import /var/lib/dkms/mok.pub
-```
-
-Set a one-time password when prompted, then reboot. Watch for the blue MOK Manager, it only stays a few seconds:
-1. **Enroll MOK** -> **Continue** -> **Yes**
-2. Type the one-time password
-3. **Reboot**
-
-After booting:
-```bash
-sudo modprobe ryzen_smu
-lsmod | grep ryzen_smu
-```
+- Target nodes: `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`.
+- Requires at least two distinct L3 cache domains and `systemctl`.
+- **Runtime execution**: Runs `systemctl set-property --runtime user.slice AllowedCPUs=<cpus>`.
+- Selection modes:
+  - `0`: All Cores (restores full CPU mask from `/sys/devices/system/cpu/present`).
+  - `1`: CCD1 Only (constrains `user.slice` tasks to the first L3 cache complex, advantageous for gaming on 7950X3D).
+  - `2`: CCD2 Only (constrains tasks to high-frequency non-V-Cache CCD).
 
 ---
 
-### MOK Manager screen didn't appear
-
-Either the timeout was too short and you missed it, or your firmware doesn't support MOK enrollment. Try `mokutil --import /var/lib/dkms/mok.pub` again and reboot. If it still doesn't appear, check BIOS for "Secure Boot Key Management", "MOK Management" or "UEFI Key Enrollment".
-
----
-
-### Secure Boot is enabled and you can't enroll the key
-
-Some OEM laptops have Secure Boot locked down. Options:
-1. Disable Secure Boot in BIOS/UEFI and reload the module
-2. Use a distro-packaged signed kernel module if one exists
-3. Build and sign with your own key and add it to the UEFI Authorized Signature Database (advanced)
-
----
-
-For macOS backend problems (DirectHW, IOPCIBridge, `debug=0x144`), see [[macOS Troubleshooting]].
-
----
-
-## Hardware detection issues
-
-ZenTune detects your CPU without `dmidecode` or any external tool: on Linux it reads `/proc/cpuinfo` through the `zenmaster` library. For the macOS equivalent, see [[macOS Troubleshooting]].
-
-### Hardware type shows "Unknown"
-
-CPU was detected but has no SMU command table. Could be: CPU is pre-Zen 1, or too new to be added yet.
-
-Try **Settings -> Re-detect hardware** first.
-
-If still Unknown, check what was actually read:
-```bash
-grep -E "^cpu family|^model" /proc/cpuinfo
-```
-
-If the family/model look right for your CPU, file a bug with that output and your CPU model name.
-
----
-
-### CPU detected as wrong family or codename
-
-Run **Settings -> Re-detect hardware**. If the wrong codename persists, it's a bug in detection logic, file a bug with your CPU model and the `cpuinfo` output from above.
-
-If you just want to pick a different premade preset table without fixing detection, use **Settings -> Edit CPU info** instead, see [[Configuration]].
-
----
-
-## Preset issues
-
-### Presets apply but the CPU reverts after a few seconds
-
-Something else is resetting the power limits, common culprits are `power-profiles-daemon`, `thermald`, `tlp`, `auto-cpufreq`. Enable **Reapply** in Settings with a short interval:
-
-**Settings** (`7`) -> **Reapply preset periodically** on -> **Reapply interval** = `3`
-
----
-
-### Presets reset after sleep/resume/hibernation
-
-The SMU loses state on suspend. Set a resume preset:
-
-**Automations** (`4`) -> **Preset on System Resume** -> pick a preset
-
-The daemon detects resume by comparing a clock that keeps running through sleep against one that doesn't, so it catches both suspend-to-RAM and hibernation with no dependency on logind. This works the same way on macOS. You'll see `Applied preset 'Balance' (woke from suspend after ~28m).` in the logs.
-
-If the resume preset never applies on Linux: `CLOCK_BOOTTIME` isn't available (daemon logs this and disables detection), or resume is restarting the service, in that case enable **Apply preset on daemon start** in Settings instead.
-
----
-
-### Automations aren't switching on AC/battery
-
-At least one of **Preset on Battery Charge** or **Preset on Battery Discharge** needs to be set. There's no separate on/off switch.
-
-Check the daemon is running:
-```bash
-systemctl is-active zentune.service
-```
-
-Check power source (Linux):
-```bash
-cat /sys/class/power_supply/AC*/online 2>/dev/null || cat /sys/class/power_supply/ACAD*/online 2>/dev/null
-```
-
-`1` = AC, `0` = battery. If the file doesn't exist, the kernel isn't reporting AC state and the monitor can't see transitions.
-
-On macOS, check `pmset -g batt` instead, see [[Automations]].
-
----
-
-### Applied preset has no effect on performance
-
-Open the **Status** tab (`6`) and check for rejected commands (marked `[!]`). Other possibilities: the CPU is throttling for thermal or VRM reasons, or your CPU family doesn't support a parameter, lines like `some-arg -> not supported on HawkPoint` in the apply output mean exactly that.
-
----
-
-### Custom preset shows no sections / editor is mostly empty
-
-The editor only shows sections for parameters the CPU's SMU firmware supports. If almost everything is hidden, the CPU may be mapped to a socket type with limited command support.
-
-Check detected family:
-```bash
-grep -i family /opt/zentune/src/Assets/config.ini
-```
-
-If Unknown or wrong, fix detection first. If correct but sections are still missing, it's a genuine limitation of that CPU's SMU firmware.
-
-The **System** section (power profile, ASUS modes, CCD affinity) never appears on macOS, that's expected, see [[Custom Presets]].
-
----
-
-## Config and setup issues
-
-### Setup wizard runs every time I start the app
-
-The `Info` section in `config.ini` is missing or incomplete, usually after a bad update, manual config editing that removed required keys, or a first run that got interrupted. Let the wizard run to completion and don't skip hardware detection; `Info` only gets written when detection finishes.
-
----
-
-### All my settings and custom presets were wiped
-
-If you hit **Reset all** in Settings, that's intentional. If it happened on its own, the `Info` section was broken and the wizard reset the config.
-
-Custom presets live in `Assets/custom.json`. Updates back it up to `/opt/zentune/custom.json.bak`, restore with:
-```bash
-cp /opt/zentune/custom.json.bak /opt/zentune/src/Assets/custom.json
-```
-
----
-
-### config.ini is not being saved
-
-Check `Assets/` is writable by the user running the TUI:
-```bash
-ls -la /opt/zentune/src/Assets/
-```
-
-The install script chowns `/opt/zentune` to your user. If you installed manually with sudo, fix it:
-```bash
-sudo chown -R "$USER" /opt/zentune/src
-```
-
----
-
-## Display and terminal issues
-
-### "Terminal too small" message
-
-Needs at least **50x25**. Make the window bigger or reduce font size, the UI comes back automatically.
-
----
-
-### Garbled characters or weird symbols
-
-Needs UTF-8 and a terminal with ANSI/truecolor support. Most modern terminals handle this fine.
-
-Check locale:
-```bash
-echo $LANG
-```
-
-Should be `en_US.UTF-8` or similar. If it's `C` or `POSIX`:
-```bash
-export LANG=en_US.UTF-8
-```
-
----
-
-### Colors look wrong or input doesn't work over SSH
-
-Check `TERM`:
-```bash
-echo $TERM
-```
-
-If it's `dumb` or empty:
-```bash
-export TERM=xterm-256color
-```
-
-Inside tmux or screen, use `tmux-256color` so colors render correctly.
-
----
-
-### App won't start outside a real terminal
-
-Needs an interactive terminal, no piped input, scripts or non-interactive shells. Run it directly in a terminal emulator. In tmux or screen, make sure you're attached to a live session.
-
----
-
-## Service path issues
-
-### Daemon starts but uses the wrong Python or the wrong script path
-
-The service file bakes in absolute paths at install time. If you moved the app, the paths go stale. Launch the TUI once, it detects the mismatch, asks for your password, and rewrites the service file automatically:
-```bash
-zentune
-```
-
-If that doesn't work, regenerate manually:
+## 7. Daemon IPC socket & process management
+
+### 7.1 "Not running" or IPC connection failure
+
+If the TUI reports `Daemon: Not running`:
+
+1. Check systemd unit status:
+   ```bash
+   systemctl status zentune.service
+   ```
+2. Confirm IPC socket existence and permissions:
+   ```bash
+   ls -l /run/zentune.sock
+   ```
+   The socket permissions must be mode `0o666` (`srw-rw-rw-`).
+3. Recovering from stale locks or uncleaned sockets:
+   If the daemon was forcefully killed (`SIGKILL`), the lock file or socket may block restart:
+   ```bash
+   sudo rm -f /run/zentune.sock /run/zentune_daemon.lock
+   sudo systemctl restart zentune.service
+   # Or with run0:
+   # run0 rm -f /run/zentune.sock /run/zentune_daemon.lock
+   # run0 systemctl restart zentune.service
+   ```
+
+### 7.2 Service flapping / restart loops
+
+`zentune.service` specifies `Restart=on-failure` with `RestartSec=5`. To isolate crash causes without continuous restarts, stop the service and execute the daemon directly in a terminal:
 
 ```bash
 sudo systemctl stop zentune.service
-sudo tee /etc/systemd/system/zentune.service > /dev/null << 'EOF'
-[Unit]
-Description=ZenTune Power Management Daemon
-After=multi-user.target
-
-[Service]
-Type=simple
-ExecStart=/opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
-Restart=on-failure
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload
-sudo systemctl start zentune.service
-```
-
-On macOS, the equivalent is the `com.horizonunix.zentune` launchd job at `/Library/LaunchDaemons/com.horizonunix.zentune.plist`; the same "launch the TUI once" fix applies there too.
-
----
-
-## Update issues
-
-### Update fails with a permission error
-
-The updater uses `sudo mv` internally to back up and swap the install directory. If sudo isn't available or the prompt fails, it aborts without touching your working install. Re-run the install script to recover:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/HorizonUnix/ZenTune/main/install.sh | bash
+sudo /opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
+# Or with run0:
+# run0 /opt/zentune/venv/bin/python3 /opt/zentune/src/Assets/daemon/daemon.py
 ```
 
 ---
 
-### Update completed but the app is broken / won't start
+## 8. ryzen_smu kernel module issues (Secure Boot only)
 
-Config and presets are backed up to `/opt/zentune/config.ini.bak` and `custom.json.bak` (the updater restores them on success). If the new version is broken, re-run the installer:
+When Secure Boot is active, presets fail to apply if `ryzen_smu` is missing or unverified.
+
+### 8.1 "ryzen_smu kernel module is not installed"
+
+Install DKMS packages and compile `ryzen_smu` following [[Linux Installation]] §2.
+Confirm module visibility:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HorizonUnix/ZenTune/main/install.sh | bash
+lsmod | grep ryzen_smu
 ```
 
-If an update died halfway, the old app dir may be at `/opt/zentune/src.bak`:
+### 8.2 Version too old (<0.1.7)
+
+Verify driver version:
 ```bash
-sudo rm -rf /opt/zentune/src
-sudo mv /opt/zentune/src.bak /opt/zentune/src
-sudo systemctl restart zentune.service
+cat /sys/kernel/ryzen_smu_drv/drv_version
 ```
+If older than `0.1.7`, pull the latest upstream source, execute `sudo make dkms-install`, and reload the driver:
+```bash
+sudo modprobe -r ryzen_smu && sudo modprobe ryzen_smu
+```
+
+### 8.3 Module verification failure on Secure Boot
+
+If `modprobe` fails with `Key was rejected by service` or `Operation not permitted`:
+1. The DKMS signing key was not imported into UEFI MOK.
+2. Enroll the certificate:
+   ```bash
+   sudo mokutil --import /var/lib/dkms/mok.pub
+   sudo reboot
+   ```
+3. Complete key authorization at the blue Shim MOK screen during boot.
 
 ---
 
-## Getting more help
+## 9. Preset reversion and sleep/resume
 
-Collect this before opening an issue (on macOS, see [[macOS Troubleshooting]]'s equivalent section instead):
+### 9.1 Presets reverting after several seconds
+
+If power limits revert shortly after application, another background utility (such as `thermald`, `power-profiles-daemon`, or an OEM EC daemon) is overriding the SMU registers.
+- Enable periodic reapplication: Open **Settings** (`7`) -> enable **Reapply preset periodically** -> set interval to `3` seconds.
+
+### 9.2 Presets resetting after suspend
+
+Hardware SMU registers clear during deep sleep (S3 or S0ix modern standby).
+- Navigate to **Automations** (`4`) -> **Preset on System Resume** -> select your target profile.
+- ZenTune detects resume by comparing monotonic clock progression against real-time clock advance, waiting `5.0` seconds (`_POST_SUSPEND_WAIT_S`) before issuing SMU commands to let firmware settle.
+
+---
+
+## 10. System diagnostic collection
+
+When reporting issues to the development tracker, collect the following diagnostics:
 
 ```bash
-# OS and kernel
+# Distribution and kernel
 uname -a
 cat /etc/os-release
 
-# Python version
+# Python and virtual environment status
 python3 --version
+/opt/zentune/venv/bin/python3 --version
 
-# ryzen_smu version (Secure Boot only)
-cat /sys/kernel/ryzen_smu_drv/drv_version 2>/dev/null || echo "not loaded"
+# Privilege tool and backend status
+which sudo run0 2>/dev/null
+powerprofilesctl get 2>/dev/null || tuned-adm active 2>/dev/null || cat /sys/firmware/acpi/platform_profile 2>/dev/null
 
-# CPU info
-grep -E "^cpu family|^model|^model name" /proc/cpuinfo
+# Hardware identification
+cat /sys/kernel/ryzen_smu_drv/drv_version 2>/dev/null || echo "ryzen_smu not loaded"
+grep -E "^cpu family|^model|^model name" /proc/cpuinfo | head -6
 
-# Daemon logs
-journalctl -u zentune.service -n 50 --no-pager
-
-# App config
-cat /opt/zentune/src/Assets/config.ini
+# Recent daemon journal receipts
+journalctl -u zentune.service -n 40 --no-pager
 ```
-
-Open an issue on [GitHub](https://github.com/HorizonUnix/ZenTune/issues) with this output and a description of what you were doing.

@@ -1,518 +1,349 @@
 # Developer Documentation
 
-Internals of ZenTune: how the pieces fit together, what each module does, and what to touch when adding hardware support.
+Technical reference for ZenTune v2.1: architecture, daemon IPC protocols, privilege elevation, power profile backends, SMU mailbox execution, and preset serialization.
 
-Third-party deps: `pyzmq` (IPC), `textual` (TUI), `textual-plotext` (Home graphs), `zenmaster` (SMU access and CPU detection, a separate pure-Python package). Everything else is stdlib.
+Third-party dependencies:
+- `pyzmq`: ZeroMQ messaging for IPC between client and daemon.
+- `textual`: Terminal user interface framework.
+- `textual-plotext`: Terminal graphing engine for live sensors.
+- `zenmaster` (>=1.0.0): Hardware detection, SMU mailbox messaging, and platform kernel interface abstraction.
 
-**A note on architecture:** the low-level SMU opcode tables, mailbox protocol, and per-platform hardware access (PCI direct / ryzen_smu on Linux, PawnIO on Windows, DirectHW / IOPCIBridge on macOS) used to live inside this repo. They've since moved into `zenmaster`, a standalone package ZenTune depends on. ZenTune's own code is now the TUI, the daemon plumbing, preset tables, and Linux-only OS integrations (ASUS WMI, power profiles, CCD affinity) that don't belong in a hardware-access library.
+Low-level SMU opcode tables and register mailboxes reside in the standalone `zenmaster` library. ZenTune encapsulates the terminal interface, privileged daemon service, safety validation, preset serialization, and Linux/macOS platform controllers.
 
 ---
 
-## File structure
+## File Structure
 
-Modules are grouped by responsibility under `Assets/`. Imports are absolute from the `Assets` package root, `from Assets.core import config as cfg`.
+All core application modules reside under `ZenTune/Assets/`. Package imports are resolved absolutely against the `Assets` namespace.
 
 ```
 ZenTune/
-├── zentune.py                  entry point: single-instance lock, dependency check, launch TUI
+├── zentune.py                  Client entry point: single-instance flock, dependency validation, TUI mount
 ├── requirements.txt            pyzmq, textual, textual-plotext, zenmaster>=1.0.0
 └── Assets/
-    ├── config.ini              generated on first run
-    ├── custom.json             saved custom presets, generated on first run
-    ├── adaptive.json           saved Adaptive Mode presets, generated on first run
+    ├── config.ini              Application configuration file (generated on initial setup)
+    ├── custom.json             Serialized custom presets storage
+    ├── adaptive.json           Serialized Adaptive Mode presets storage
     ├── core/
-    │   ├── config.py           paths, ConfigParser singleton, interval clamp, REQUIRED schema
-    │   ├── platform.py         IS_LINUX / IS_MACOS / RUNTIME_DIR
-    │   ├── powerstate.py       on_ac() - power_supply sysfs on Linux, pmset on macOS
-    │   ├── hardware.py         CPU detection via zenmaster, ryzen_smu/macOS backend checks
-    │   └── ipc.py              DaemonClient (ZMQ REQ wrapper) + get_client() singleton
+    │   ├── config.py           ConfigParser singleton, interval clamping, REQUIRED schema definition
+    │   ├── platform.py         IS_LINUX, IS_MACOS, RUNTIME_DIR (/run on Linux, /var/run on macOS)
+    │   ├── powerstate.py       AC power detection (power_supply sysfs on Linux, pmset on macOS)
+    │   ├── hardware.py         Hardware identification via zenmaster, ryzen_smu and macOS backend checks
+    │   └── ipc.py              DaemonClient ZeroMQ REQ wrapper and singleton getter
     ├── daemon/
-    │   ├── daemon.py           PowerDaemon assembly, ZMQ REP loop, main() / startup
-    │   ├── util.py             daemon free functions: SMU apply, preset resolution, lock, _on_ac
-    │   ├── loops.py            LoopsMixin: reapply / power-state / suspend loops
-    │   ├── commands.py         CommandsMixin: the _cmd_* IPC handlers + handle()
-    │   ├── adaptive.py         AdaptiveMixin: Adaptive Mode loop and commands (Linux only)
-    │   ├── service.py          sudo helpers, venv bootstrap, dispatches to launchd.py/systemd.py
-    │   ├── systemd.py          systemd unit install/uninstall/restart (Linux)
-    │   └── launchd.py          launchd plist install/uninstall/restart (macOS)
+    │   ├── daemon.py           PowerDaemon assembly, ZeroMQ REP server loop, signal handlers
+    │   ├── util.py             Daemon utility functions: SMU execution, preset resolution, single-instance lock
+    │   ├── loops.py            LoopsMixin: reapply timer loop, power state monitor, suspend/resume monitor
+    │   ├── commands.py         CommandsMixin: IPC command handlers (_cmd_*)
+    │   ├── adaptive.py         AdaptiveMixin: dynamic tuning state machine and sensor loop (Linux only)
+    │   ├── service.py          Privilege abstraction (sudo and run0), venv bootstrap, backend dispatch
+    │   ├── systemd.py          systemd unit generation, installation, and journalctl inspection (Linux)
+    │   └── launchd.py          launchd plist generation, bootstrap, and log inspection (macOS)
     ├── engine/
-    │   ├── presets.py          built-in preset tables (wattages etc.), family dispatch, RYZEN_FAMILY
-    │   ├── adaptive.py         Adaptive Mode control maths (power ramp, CO, iGPU clock)
-    │   └── runner.py           routes sys-*/nvidia-clocks locally, everything else to zenmaster.apply
+    │   ├── presets.py          Built-in preset definitions (Preset dataclass), family dispatch tables
+    │   ├── adaptive.py         Adaptive Mode control math (power ramp, Curve Optimizer, iGPU clock)
+    │   └── runner.py           Argument partitioning: routes sys-* to platformctl, nvidia-* to NVML, SMU to zenmaster
     ├── flows/
-    │   ├── setup.py            first-run integrity check, config defaults, reset_all
-    │   └── updater.py          version check, stable/beta download, self-update
+    │   ├── setup.py            First-run configuration initialization, integrity validation, reset routines
+    │   └── updater.py          Version parsing, GitHub release downloads, atomic update workflows
     ├── system/
-    │   ├── sensors.py          hwmon / pm_table / sysfs reads, capabilities()
-    │   ├── nvcheck.py          NVIDIA dGPU presence and ROP check
-    │   ├── nvml.py             NVML bindings shared by nvcheck and runner's NVIDIA apply path
-    │   └── platformctl.py      power profile, ASUS WMI, CCD affinity (Linux only, runs inside the daemon)
+    │   ├── sensors.py          Hardware sensor abstraction (hwmon, PM table, sysfs)
+    │   ├── nvcheck.py          NVIDIA discrete GPU presence detection
+    │   ├── nvml.py             NVML ctypes bindings for clock offsets and power limit management
+    │   └── platformctl.py      Power profile daemon cascade, ASUS WMI sysfs, CCD affinity, EPP, CPU boost
     ├── tuning/
-    │   ├── power.py            built-in preset list, apply dispatch to the daemon
-    │   ├── custom.py           custom-preset field definitions, JSON I/O, build_args()
-    │   ├── adaptivepreset.py   Adaptive Mode preset storage (adaptive.json)
-    │   └── automations.py      AC / battery / resume slot state helpers
+    │   ├── power.py            Built-in preset enumeration and daemon apply dispatch
+    │   ├── custom.py           Custom preset field definitions, validation ranges, arg builders
+    │   ├── adaptivepreset.py   Adaptive preset structure and JSON serialization
+    │   ├── automations.py      Power automation slot state helpers (OnAC, OnBattery, OnResume)
+    │   └── backup.py           JSON preset backup and restore (BACKUP_VERSION = 1)
     └── tui/
-        ├── app.py             ZenTuneApp: TabbedContent, key bindings, status refresh loop
-        ├── tabs/              one module per tab (homeView, premadeView, customView, adaptiveView, …)
-        ├── modals.py          About, Updater, Sudo, confirm, log and hardware-info modals
-        ├── wizard.py          first-run SetupWizard (3-step ModalScreen)
-        ├── helpers.py         banner, status line, do_apply(), adaptive_running()
-        └── app.tcss           Textual CSS stylesheet
+        ├── app.py              ZenTuneApp: TabbedContent coordinator, key bindings, status polling
+        ├── tabs/               Individual tab screen implementations (homeView, premadeView, etc.)
+        ├── modals.py           Modal dialogues: SudoModal, Run0Modal, UpdaterModal, HardwareInfoModal
+        ├── wizard.py           First-run SetupWizard modal screen
+        ├── helpers.py          Status line formatters, banner art, privilege verification helpers
+        └── app.tcss            Textual CSS styling
 ```
 
 ---
 
-## Entry point (`zentune.py`)
+## Client-Daemon Two-Process Architecture
 
-Runs as your normal user:
-
-1. Acquires a single-instance lock with `flock` on `/tmp/zentune_tui.lock` (Linux and macOS both use `/tmp`) - a second TUI exits immediately, showing a "ZenTune is already running." error screen instead of a silent failure.
-2. Runs `ensure_custom_presets_file()` and `check_python_deps()` from `flows/setup.py`. The latter checks that every package in `requirements.txt` is importable (no `dmidecode` or other external-binary check anymore, hardware detection reads CPUID sysctls/`/proc/cpuinfo` directly); a non-`None` result goes to the TUI as `FatalErrorModal`.
-3. Runs `needs_setup()`; on first run calls `init_config()`, otherwise `check_integrity()` from `flows/setup.py` to verify `config.ini` and `custom.json` exist with required keys.
-4. Launches the Textual app via `Assets.tui.app.run(...)`.
-
-After mount, `app.py`'s `_deferred_startup()` calls `check_macos_backend()` on macOS or `check_ryzen_smu()` on Linux, both in `core/hardware.py`. On Linux, `check_ryzen_smu()` returns `None` immediately when Secure Boot is off (PCI backend, no module check needed); with Secure Boot on, it inspects `ryzen_smu` and returns an error string if missing, too old, unsigned, or not loaded. On macOS, `check_macos_backend()` returns `None` if DirectHW is loaded, or if the kext-free IOPCIBridge path is usable (`debug=0x144` boot-arg present); otherwise it returns install instructions linking `cfg.MACOS_BACKEND_WIKI_URL`. Either way, a non-`None` result triggers `FatalErrorModal`.
-
-The app's `run()` returns a string result; `"setup-done"` / `"relaunch"` re-exec the process with `os.execv`, `"reset"` calls `reset_all()` (and tells the daemon to `reset_state` first, if reachable) before re-execing.
-
----
-
-## Two-process design
-
-Two separate processes:
-
-**TUI** (`Assets/tui/`) - runs as your normal user, handles all interaction, never touches CPU registers.
-
-**Daemon** (`Assets/daemon/daemon.py`) - runs as root via systemd (Linux) or launchd (macOS), the only process that writes to the CPU. Binds a ZeroMQ REP socket at `cfg.ZMQ_SOCKET_ADDR` (`ipc:///run/zentune.sock` on Linux, `ipc:///var/run/zentune.sock` on macOS - `core/platform.py`'s `RUNTIME_DIR` picks the right root).
-
-Split because SMU writes need root, keeping the TUI unprivileged reduces attack surface, and the daemon validates everything before acting. Socket is chmoded 666 at startup so the TUI can connect. Both sides take single-instance locks: `/tmp/zentune_tui.lock` (TUI) and `{RUNTIME_DIR}/zentune_daemon.lock` (daemon).
-
----
-
-## IPC layer (`core/ipc.py`)
-
-`DaemonClient` wraps a ZeroMQ `REQ` socket. Send and receive both have a 2-second timeout (`TIMEOUT_MS = 2_000`). On any error (ZMQ exception, JSON parse failure, timeout, missing socket), `_send()` closes the socket and returns `None`; next call creates a fresh connection. Every public method returns a fallback value when the daemon isn't available.
-
-```python
-from Assets.core.ipc import get_client
-
-client = get_client()
-if client.ping():
-    result = client.apply(args="--tctl-temp=90", mode="Balance")
-```
-
-`get_client()` returns a module-level singleton guarded by a `threading.Lock`.
-
-### IPC commands
-
-| Command | Payload fields | Returns |
-|---------|---------------|---------|
-| `ping` | none | `{"ok": True, "version": "..."}` |
-| `apply` | `args`, `mode` | `{"ok": True, "output": "...", "rejected": bool}` |
-| `apply_loop` | `args`, `mode`, `interval`, `automation` | `{"ok": True}` |
-| `stop_loop` | none | `{"ok": True}` |
-| `status` | none | `mode`, `args`, `running_loop`, `interval`, `on_ac`, `automation`, `last_output`, `last_rejected`, `version`, `backend`, `adaptive` |
-| `apply_saved` | none | re-derives all runtime state from config: stops the loop/monitor, then starts the loop, the monitor, a single apply, or goes idle - whichever config implies |
-| `reload_config` | none | `{"ok": True}` |
-| `reset_state` | none | stops the loop and clears the in-memory preset (used by Reset all) |
-| `adaptive_start` | `preset`, optional `values` | `{"ok": True, "caps": [...]}` |
-| `adaptive_stop` | none | `{"ok": True, "reverted": bool}` |
-
-There's no `dmidecode` command; CPU detection runs directly in the TUI process through `zenmaster.hardware`, no root needed, so there's nothing to proxy through the daemon.
-
-**To add an IPC command:** add the `_cmd_*` handler to the right daemon mixin (`commands.py` for general, `adaptive.py` for adaptive), add a `_dispatch` entry in `PowerDaemon.__init__`, then the matching client method in `ipc.py`.
-
----
-
-## Daemon internals (`daemon/`)
-
-`PowerDaemon` (`daemon.py`) is assembled from three mixins - `CommandsMixin` (`commands.py`), `LoopsMixin` (`loops.py`), `AdaptiveMixin` (`adaptive.py`) - over the free functions in `util.py`. Manages the ZMQ server loop and up to four background threads. All shared state is under `self._lock`.
-
-### Background threads
-
-First three live in `LoopsMixin` (`loops.py`); adaptive loop in `AdaptiveMixin` (`adaptive.py`, Linux only).
-
-**Reapply loop** (`_loop_body`) - started by `apply_loop`. Calls `_apply_once()` every N seconds. With an automation slot set, picks the correct preset for the current AC/battery state each tick and logs on transitions.
-
-**Power monitor** (`_monitor_body`) - polls `core.powerstate.on_ac()` for AC state changes (power_supply sysfs on Linux, `pmset -g batt` on macOS), applies the matching slot, skips empty slots. Runs independently of the reapply loop.
-
-**Suspend monitor** (`_suspend_monitor_body`) - compares `_clock_boottime()` (`CLOCK_BOOTTIME` on Linux, wall-clock `time.time()` on macOS, both keep advancing through sleep) against `time.monotonic()` (which doesn't). Gap exceeds threshold -> system just resumed -> reads `OnResume` from config and applies it. Catches suspend-to-RAM and hibernation with no logind dependency, and works the same way on both platforms. Logs and disables itself if `CLOCK_BOOTTIME` isn't available on Linux.
-
-**Adaptive loop** (`_adaptive_body`, Linux only) - started by `adaptive_start`. Each tick: samples sensors, computes dynamic args (`engine/adaptive.py`) plus ASUS/NVIDIA args, applies them. Reapply loop and power monitor skip their ticks while this runs.
-
-`_effective_mode_args()` resolves which preset actually applies given the base preset, automation slots, and current power state. On transitions it's called with `keep_on_empty=True` so an empty slot leaves current settings untouched. `_load_saved_preset()` reconstructs state from config on startup and `apply_saved`.
-
-`apply_saved` is the resync entry point - fully re-derives runtime state from config, so the TUI just writes config and calls `apply_saved`. Automation is active whenever `OnAC` or `OnBattery` is set; no separate flag. Every command path leaves coherent state.
-
-### `_apply_once(args, mode, *, reason="")`
-
-The single place CPU settings are written. Returns `(output, rejected)` - `output` is the per-command status log, `rejected` is True if the SMU refused anything. When `reason` is set and the apply succeeded, the daemon logs one line:
+ZenTune enforces strict separation between an unprivileged client interface and a privileged root daemon.
 
 ```
-Applied preset 'Eco' (power source changed from AC to battery).
-Applied preset 'Balance' (woke from suspend after ~28m).
++-------------------------------------------------------------+
+|                     Unprivileged Client                     |
+|          ZenTune TUI (textual)  -  Runs as standard user     |
+|          Lock: /tmp/zentune_tui.lock                        |
++-------------------------------------------------------------+
+                               |
+                               | ZeroMQ REQ/REP over IPC
+                               | Address: ipc://{RUNTIME_DIR}/zentune.sock
+                               | Socket Permissions: 0o666 (world-writable)
+                               v
++-------------------------------------------------------------+
+|                      Privileged Daemon                      |
+|          PowerDaemon (daemon.py)  -  Runs as root           |
+|          Lock: {RUNTIME_DIR}/zentune_daemon.lock            |
++-------------------------------------------------------------+
+         |                        |                       |
+         v                        v                       v
++------------------+    +-------------------+   +--------------------+
+| zenmaster (SMU)  |    |  platformctl.py   |   |   NVML (libnvidia) |
+| HSMP / MP1 / RSMU|    | ppd > tuned > sys |   | Clock Offsets / PL |
++------------------+    +-------------------+   +--------------------+
 ```
 
-Steady-state reapply ticks pass no reason and stay at debug level, so the log isn't flooded. The method updates `self._mode`, `self._args`, `self._last_output` and `self._last_rejected` under the lock - these are what the `status` command reports.
+### IPC Channel Characteristics
 
-### Dispatch and main loop
+- **Socket Address**: `ipc://{RUNTIME_DIR}/zentune.sock` where `RUNTIME_DIR` evaluates to `/run` on Linux and `/var/run` on macOS.
+- **Permissions**: The daemon explicitly sets `0o666` world-writable permissions on `zentune.sock` immediately after binding (`daemon.py:102`). This allows client processes executed by unprivileged local users to establish IPC connections without root access.
+- **Timeout & Resilience**: `DaemonClient` (`core/ipc.py`) enforces a 2,000 ms timeout (`TIMEOUT_MS = 2_000`). If a request times out, receives malformed JSON, or encounters an OS socket error, the client closes the socket handle and resets state. The next call instantiates a clean connection.
+- **Single-Instance Locks**: The client acquires `/tmp/zentune_tui.lock` using `fcntl.flock` with `LOCK_EX | LOCK_NB`. The daemon locks `{RUNTIME_DIR}/zentune_daemon.lock`.
 
-`self._dispatch` maps command names to `_cmd_*` methods. `handle(raw)` parses the JSON, looks up the command, calls it, returns the JSON response (exceptions become `{"ok": False, "error": ...}`). The `run()` loop receives on the REP socket, calls `handle()`, sends the response, breaks on ZMQ error. `SIGTERM`/`SIGINT` stop threads, unlink socket, exit.
+### IPC Command Surface
 
-### Startup checks
-
-`main()` logs an actionable message for each problem, using `zenmaster.smu`'s cross-platform `ensure_backend()` / `unavailable_reason()`:
-
-- Backend ready -> logs `{driver} driver ready (version {version}).`
-- Linux, Secure Boot off, PCI usable -> `Secure Boot disabled, using PCI direct access backend.`
-- Backend unavailable -> logs the platform's `unavailable_reason()` text plus an install-guide link: `cfg.RYZEN_SMU_WIKI_URL` on Linux, `cfg.MACOS_BACKEND_WIKI_URL` on macOS
-- Intel CPU -> warning, continues (presets won't apply)
-- Another daemon instance holds `{RUNTIME_DIR}/zentune_daemon.lock` -> exits
-
-These exact strings are quoted in [[Linux Troubleshooting]] and [[macOS Troubleshooting]] - update those pages if you change them.
+| Command | Payload | Response | Description |
+|---|---|---|---|
+| `ping` | None | `{"ok": True, "version": "..."}` | Daemon liveness verification and version check. |
+| `apply` | `args`, `mode` | `{"ok": True, "output": "...", "rejected": bool}` | Executes an immediate hardware profile apply. |
+| `apply_loop` | `args`, `mode`, `interval`, `automation` | `{"ok": True}` | Starts the periodic background reapply loop. |
+| `stop_loop` | None | `{"ok": True}` | Halts the active reapply loop. |
+| `status` | None | Dict of runtime state | Reports active mode, arguments, loop state, AC status, and SMU output. |
+| `apply_saved` | None | Dict of applied state | Re-evaluates `config.ini` and transitions daemon state accordingly. |
+| `reload_config` | None | `{"ok": True}` | Re-reads configuration parameters from disk. |
+| `reset_state` | None | `{"ok": True}` | Cancels execution loops and clears cached preset state. |
+| `adaptive_start` | `preset`, `values` | `{"ok": True, "caps": [...]}` | Starts the dynamic Adaptive Mode loop (Linux only). |
+| `adaptive_stop` | None | `{"ok": True, "reverted": bool}` | Halts Adaptive Mode and restores saved preset. |
 
 ---
 
-## SMU layer (external `zenmaster` package)
+## Privilege Elevation Subsystem (`Assets/daemon/service.py`)
 
-ZenTune no longer talks to hardware directly. `Assets/engine/runner.py::apply_args()` is a thin router:
+ZenTune supports both systemd `run0` and traditional `sudo` for operations requiring elevated access, such as installing system services, configuring virtual environments, and writing protected files.
 
-1. `shlex.split` the args string
-2. `sys-*` tokens -> `_apply_system()` -> `Assets/system/platformctl.py` (Linux-only OS integrations)
-3. `nvidia-clocks=...` -> `_apply_nvidia()` -> NVML bindings, local to ZenTune
-4. Everything else -> `zenmaster.apply.apply(args_str, family)`, which does the actual opcode lookup, mailbox send, and per-family scaling (e.g. skin-temp × 256), and returns per-command results
-5. Results are formatted into the human-readable output string the Status tab and daemon logs show, marking SMU-rejected commands `[!]`
+### Tool Selection & Polkit Integration
 
-```python
-from zenmaster.apply import apply
-from zenmaster.smu import status_name
+- `get_privilege_tool()`: On macOS, returns `"sudo"`. On Linux, reads `[Settings] PrivilegeTool` from `config.ini` (`auto`, `sudo`, or `run0`). When set to `auto`, the engine checks whether `sudo` exists, falling back to `run0`, then returning `"none"`.
+- **Command Construction**:
+  - For `run0`: Base command is `["run0", "--background=", "--pipe"]`. If executing in non-interactive mode, `--no-ask-password` is appended. This construction ensures standard streams pass cleanly without terminal escape pollution while delegating authentication to the system Polkit agent.
+  - For `sudo`: Base command is `["sudo"]`. Appends `-n` for non-interactive calls, or `-S -p ""` when feeding passwords via stdin.
+- **Interactive Authentication**:
+  - `prime_privilege(password)`: For `run0`, executes `run0 --background= --pipe true`. `run0` relies entirely on system Polkit agents (desktop graphical dialogs or TTY agents); it does not accept passwords on stdin. If authorization is dismissed or denied, the method inspects stdout and stderr for cancellation keywords (`"cancel"`, `"denied"`, `"not authorized"`, `"dismiss"`, `"closed"`) and sets `_last_auth_cancelled = True`.
+  - For `sudo`, `prime_sudo(password)` validates credentials via `sudo -S -p "" -v`.
+- **File Installation**: `privilege_write_file(path, content, suffix, owner, mode)` writes payload to a `tempfile.NamedTemporaryFile` and moves it via `install -m <mode> -o <owner> <tmp> <path>` executed under the privileged tool.
+- **systemd Bypass**: In `Assets/daemon/systemd.py`, privilege pre-checks via `privilege_available()` are intentionally bypassed when `get_privilege_tool() == "run0"`. Because Polkit invokes authentication interactively at execution time, a non-interactive pre-flight check would fail on unprimed sessions.
 
-results, rejected = apply("--tctl-temp=90 --stapm-limit=25000", family)
+---
+
+## Power Profile & Platform Management (`Assets/system/platformctl.py`)
+
+The platform management subsystem controls operating system power daemons, kernel ACPI interfaces, ASUS notebook WMI switches, CPU Energy Performance Preference (EPP), and CPU Turbo Boost.
+
+### Backend Prioritization Cascade
+
+When resolving platform power profiles, ZenTune queries backends in strict order:
+
+```
+                  +----------------------------------+
+                  |  get_power_profile_backend()     |
+                  +----------------------------------+
+                                   |
+                [1] Is power-profiles-daemon active?
+                               /        \
+                            Yes          No
+                            /              \
+            Backend: "ppd"        [2] Is TuneD active?
+            (powerprofilesctl /          /          \
+             busctl D-Bus)             Yes           No
+                                       /               \
+                       Backend: "tuned"         [3] Does ACPI sysfs exist?
+                       (tuned-adm active)      /sys/firmware/acpi/platform_profile
+                                                        /              \
+                                                     Yes                No
+                                                     /                    \
+                                      Backend: "sysfs"            Backend: "none"
 ```
 
-Everything that used to be documented here, the MP1/RSMU mailbox protocol, per-family socket groups and command tables, the PCI-direct vs. ryzen_smu backend selection on Linux, PawnIO on Windows, and DirectHW/IOPCIBridge on macOS, now lives in the `zenmaster`. Read that project's own documentation before touching hardware-access code; ZenTune only consumes its public API (`zenmaster.apply`, `zenmaster.smu`, `zenmaster.hardware`, `zenmaster.runner`).
+1. **`ppd` (`power-profiles-daemon` or `tuned-ppd`)**: Tested via `is_ppd_active()`. Runs `powerprofilesctl get`, checks `systemctl is-active power-profiles-daemon`, and queries D-Bus property `net.hadess.PowerProfiles` via `busctl`.
+2. **`tuned` (`TuneD`)**: Tested via `is_tuned_active()`. Executes `tuned-adm active` and verifies active profile output.
+3. **`sysfs` (Direct Kernel ACPI Fallback)**: Used only when no system daemon is active. Directly targets `/sys/firmware/acpi/platform_profile`.
+4. **`none`**: Returned when no platform profile interface is exposed by hardware or kernel.
 
-`SMU_OK` / `SMU_FAILED` / etc. and `status_name()` also come from `zenmaster.smu`, used only for formatting here.
+*Prioritization rationale*: Writing directly to `/sys/firmware/acpi/platform_profile` while `power-profiles-daemon` or `tuned` is active creates race conditions where the system daemon immediately overrides the manual sysfs write. ZenTune interacts with the active service first and reserves direct sysfs manipulation for systems without a running power daemon.
 
-**NVIDIA:** `--nvidia-clocks=max,core,mem[,power]` stays local to ZenTune (`_apply_nvidia`/`_nvml_apply` in `runner.py`). Uses NVML (`libnvidia-ml.so.1`) directly via `ctypes`: `nvmlDeviceSetGpuLockedClocks`/`nvmlDeviceResetGpuLockedClocks` for the clock cap, `nvmlDeviceSetPowerManagementLimit` for the power limit, and `nvmlDeviceSetClockOffsets` (falling back to the legacy `nvmlDeviceSetGpcClkVfOffset`/`nvmlDeviceSetMemClkVfOffset` pair) for core/mem offsets.
+### Settling Delays and Anti-Flap Timers
+
+Hardware and platform controllers require discrete settling intervals to transition power states safely:
+
+- **Power Profile Settling Delay**: `set_power_profile()` introduces an explicit 0.5-second settling delay (`time.sleep(0.5)`) after applying profiles across all backends (`ppd`, `tuned`, and `sysfs`). This allows embedded controllers and firmware thermal tables to stabilize before subsequent commands execute.
+- **ASUS dGPU Bus Rescan Delay**: In `set_asus_eco()`, re-enabling discrete graphics requires a 50 ms delay (`time.sleep(0.05)`) prior to writing `"1"` to `/sys/bus/pci/rescan`.
+- **Post-Suspend Resume Delay**: In `Assets/daemon/loops.py`, `_POST_SUSPEND_WAIT_S = 5.0` enforces a 5.0s post-suspend wait delay following wake events before reapplying presets. This prevents commands from executing before device drivers, PCIe bridges, and power delivery ICs finish resume staging.
+- **Anti-Flap Cooldown**: A 3.0-second delay (`time.monotonic() - last_smu_apply < 3.0`) in the power state monitor prevents rapid cycling caused by unstable AC adapters or intermittent charging connections.
+
+### CPU Energy Performance Preference & Boost
+
+- **Energy Performance Preference (EPP)**:
+  - Detection: Scans `/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference`, falling back to `/sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference`.
+  - Values: `power`, `balance_power`, `balance_performance`, `performance`.
+  - Execution: Controlled via `--sys-epp` (indices 0 through 3). `set_epp(index)` writes the corresponding string to every available CPU core node.
+- **CPU Turbo Boost**:
+  - Detection: Validates existence of `/sys/devices/system/cpu/cpufreq/boost`.
+  - Execution: Controlled via `--sys-cpu-boost` (index `0` for disabled, `1` for enabled). `set_cpu_boost(index)` writes `"0"` or `"1"` directly to the boost node.
+
+### ASUS WMI Integration & Safety Guards
+
+Controls `/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy` (fallback `/sys/class/firmware-attributes/asus-armoury/attributes/`):
+- Performance Modes: `Silent` (`2`), `Balanced` (`0`), `Turbo` (`1`).
+- GPU Eco Mode: Refuses to disable dGPU if `nvidia_drm` has an active reference count (`/sys/module/nvidia_drm/refcnt > 0`), if AMD dGPU runtime status is not suspended, or if GPU MUX is set to Ultimate mode (which would cause display loss).
+- GPU MUX Mode: Switches between `dGPU (Ultimate)` and `Optimus (Hybrid)`. Refuses changes if dGPU is disabled in Eco mode, and informs the user that a system reboot is required.
 
 ---
 
-## System settings layer (`system/platformctl.py`)
+## SMU Runner & Mailbox Architecture (`Assets/engine/runner.py`)
 
-Linux only. Pseudo-args prefixed `sys-` are not SMU commands. `runner.apply_args()` routes them through `platformctl.py`, which runs inside the daemon (root):
+`runner.py::apply_args()` partitions input arguments into three execution domains:
+1. `sys-*` tokens: Routed to `_apply_system()` to invoke `platformctl.py` setters.
+2. `nvidia-clocks=*` tokens: Routed to `_apply_nvidia()` for local NVML execution.
+3. SMU tokens: Passed to `zenmaster.apply.apply(args_str, family)`.
 
-| Arg | Backend |
-|-----|---------|
-| `sys-power-profile=0\|1\|2` | `/sys/firmware/acpi/platform_profile`, falling back to `powerprofilesctl`, then `tuned-adm` |
-| `sys-asus-mode=0\|1\|2` | ASUS `throttle_thermal_policy` (asus-nb-wmi sysfs or asus-armoury firmware-attributes) |
-| `sys-asus-eco=0\|1` | ASUS `dgpu_disable` |
-| `sys-asus-mux=0\|1` | ASUS `gpu_mux_mode` |
-| `sys-ccd-affinity=0\|1\|2` | `systemctl set-property --runtime user.slice AllowedCPUs=...` |
+### Parameter Sanitization
 
-- `resolve_profile()` maps canonical profile names to whatever the firmware offers, using the same synonym table as G-Helper (`platform_profile_choices`).
-- `set_power_profile()` tries sysfs first, then `powerprofilesctl` (covers power-profiles-daemon and Fedora's tuned-ppd), then `tuned-adm`.
-- `tlp_profile_conflict()` checks `/etc/tlp.conf` for `PLATFORM_PROFILE_ON_AC/BAT`; if set, logs a warning that TLP will fight over the profile.
-- ASUS paths try three candidates: asus-nb-wmi platform device, generic platform bus, asus-armoury firmware-attributes (kernel 6.8+).
-- `set_asus_eco()` carries G-Helper's safety guards (refuses while the dGPU driver is active or MUX is in Ultimate mode) and triggers a PCI bus rescan after re-enabling the dGPU.
-- `_l3_domains()` reads `shared_cpu_list` to find CCDs; `ccd_affinity_available()` is true only with two or more L3 domains.
-- Each setter caches its last written value and skips the write if nothing changed.
+For non-Curve-Optimizer SMU parameters, any non-positive value (`int(val, 0) <= 0`) is explicitly forced to `--{name}=0`. Curve Optimizer tokens (`set-coall`, `set-coper`, `set-cogfx`) permit signed negative offsets and bypass this rule.
 
-On macOS, none of these paths exist, so every field in the Custom Preset Editor's **System** section is hidden automatically, there's no macOS branch to maintain here.
+### ZenMaster Mailbox Routing
+
+The `zenmaster` package arbitrates communication across three physical SMU mailboxes:
+- **MP1**: Primary microprocessor mailbox for client APUs and mobile platforms. Handles STAPM, fast/slow power limits, and temperature limits.
+- **RSMU**: Secondary management unit mailbox used on specific desktop socket architectures and APU sub-blocks.
+- **HSMP** (Host System Management Port): Used on server, workstation, and select multi-CCD processors. Curve Optimizer margins on HSMP are calculated as signed 16-bit PSM margins rather than standard 20-bit two's complement offsets.
+
+### SMU Status Codes
+
+Firmware execution responses return standardized status codes: `0x01` (`SMU_OK`), `0xFF` (`SMU_FAILED`), `0xFE` (`SMU_UNKNOWN_CMD`), `0xFD` (`SMU_REJECTED_PREREQ`), and `0xFC` (`SMU_REJECTED_BUSY`).
+
+| Code | Enumeration | Description |
+|---|---|---|
+| `0x01` | `SMU_OK` | Command accepted and executed successfully by SMU firmware. |
+| `0xFF` | `SMU_FAILED` | Firmware rejected command execution or internal failure occurred. |
+| `0xFE` | `SMU_UNKNOWN_CMD` | Opcode is unsupported by target processor family firmware. |
+| `0xFD` | `SMU_REJECTED_PREREQ` | Command prerequisite not satisfied (e.g. overclocking bit not enabled). |
+| `0xFC` | `SMU_REJECTED_BUSY` | SMU mailbox interface timed out or was busy servicing higher-priority telemetry. |
 
 ---
 
-## Preset system (`engine/presets.py`)
+## NVIDIA NVML Integration (`Assets/system/nvml.py` & `runner.py`)
 
-Each built-in preset is a space-separated string of ryzenadj-style args (e.g. `"--tctl-temp=90 --stapm-limit=25000 ..."`), ported from the original UXTU's `PremadePresets.cs`. This table is ZenTune's own and is separate from zenmaster's opcode/mailbox tables, it defines *values*, not which SMU commands exist for a family.
+Discrete NVIDIA GPU parameters are applied directly in ZenTune via `libnvidia-ml.so.1` ctypes bindings.
+
+### Power Limits and Clock Controls
+
+- **Power Limit**: Input values in Watts are converted to milliwatts (`power_limit * 1000`) before calling `nvmlDeviceSetPowerManagementLimit()`. If the GPU does not support software power limit changes (`NVML_ERROR_NOT_SUPPORTED`, error code 3), the error is caught and logged.
+- **Locked Clocks**: Setting clock cap `< 4000` MHz locks frequency via `nvmlDeviceSetGpuLockedClocks(dev, 0, max_clk)`. Setting cap to `4000` MHz calls `nvmlDeviceResetGpuLockedClocks(dev)` to release the lock.
+- **Clock Offsets via `_ClockOffset`**:
+  - Modern API: ZenTune constructs a `_ClockOffset` struct defined as:
+    ```python
+    class _ClockOffset(ctypes.Structure):
+        _fields_ = [
+            ("version", ctypes.c_uint),
+            ("type", ctypes.c_uint),
+            ("pstate", ctypes.c_uint),
+            ("clockOffsetMHz", ctypes.c_int),
+            ("minClockOffsetMHz", ctypes.c_int),
+            ("maxClockOffsetMHz", ctypes.c_int),
+        ]
+    ```
+    Version is encoded as `OFFSET_V1 = ctypes.sizeof(_ClockOffset) | (1 << 24)`. Offsets are committed via `nvmlDeviceSetClockOffsets()`.
+  - Legacy Fallback: If `nvmlDeviceSetClockOffsets()` is unavailable or returns unsupported, ZenTune falls back to calling legacy entry points `nvmlDeviceSetGpcClkVfOffset()` for core clock and `nvmlDeviceSetMemClkVfOffset()` for memory clock.
+
+---
+
+## Preset Serialization & Backup (`Assets/tuning/backup.py`)
+
+ZenTune manages three distinct JSON data files for storing user tuning configurations:
+
+1. **`custom.json`**: List of custom preset definitions. Stores field enabled flags and display-unit values (W, A, °C, MHz).
+2. **`adaptive.json`**: Dictionary of named adaptive tuning configurations specifying thermal targets, baseline power, and load-ramping boundaries.
+3. **`~/zentune_backup.json`**: Unified export archive containing custom and adaptive profiles.
+
+### Backup Schema Specification
+
+- Constant Identifier: `BACKUP_FORMAT = "ZenTune Preset Backup"`
+- Version Number: `BACKUP_VERSION = 1`
+
+```json
+{
+  "format": "ZenTune Preset Backup",
+  "version": 1,
+  "created_utc": "2026-09-13T14:35:00.000000+00:00",
+  "custom_presets": [
+    {
+      "name": "Performance_Custom",
+      "tctl_temp": { "enabled": true, "value": 90 },
+      "stapm_limit": { "enabled": true, "value": 35 },
+      "fast_limit": { "enabled": true, "value": 45 },
+      "stapm_time": { "enabled": false, "value": 64 }
+    }
+  ],
+  "adaptive_presets": {
+    "Adaptive_Custom": {
+      "max_temp": 95,
+      "power": 35,
+      "co_max": 30,
+      "igpu_min": 400,
+      "igpu_max": 1900,
+      "min_cpu_clk": 1500,
+      "enable_co": true,
+      "enable_igpu": false,
+      "enable_asus": false,
+      "asus_mode": 1,
+      "enable_nvidia": false,
+      "nv_max_clk": 4000,
+      "nv_core_offset": 0,
+      "nv_mem_offset": 0,
+      "nv_power_limit": 0
+    }
+  }
+}
+```
+
+### Import Merge Semantics
+
+`import_backup(source_path, merge=True)` supports non-destructive restoration:
+- When `merge=True`: Incoming custom presets overwrite existing profiles with identical names while preserving unique local presets. Adaptive dictionary keys are merged in place.
+- When `merge=False`: Local `custom.json` and `adaptive.json` files are overwritten completely by the backup contents.
+- Writes are committed atomically using `cfg.atomic_write()`.
+
+---
+
+## macOS Hardware SMU Backends
+
+Hardware detection and register access on macOS Hackintosh systems run through `Assets/core/hardware.py::check_macos_backend()`:
+
+1. **DirectHW (`zenmaster.directhw`) — Priority 1**:
+   Requires `DirectHW.kext` loaded into the kernel (System Integrity Protection configured with `csr-active-config = 03080000`). Grants physical memory access to inspect raw SMU PM tables via CLI commands (`zenmaster --sensors` / `zenmaster --table`) and issue SMU mailbox commands. Home tab sensor plots in the TUI are Linux-only (`active = []` on macOS in `homeView.py`), where the Home tab renders only the quick navigation menu.
+2. **IOPCIBridge (`zenmaster.iopci`) — Priority 2**:
+   Kext-free fallback using IOKit's `IOPCIBridge` service. Requires boot argument `debug=0x144` configured in `kern.bootargs`. Allows configuration space access to issue SMU mailbox commands and configure power limits without kernel extensions. Physical memory mapping is unavailable under this backend.
+
+---
+
+## Premade Presets Definition (`Assets/engine/presets.py`)
+
+Built-in presets are defined using the `Preset` dataclass:
 
 ```python
 @dataclass
 class Preset:
     Eco: str
-    Balance: str
+    Balanced: str
     Performance: str
     Extreme: str
 ```
 
-`get_preset(cpu_type, family, cpu_model, variant="")` dispatches in this order:
-
-1. **Variant match** `_variant_preset(variant)` - specific devices like Framework Laptop models
-2. **APU family** `_apu_preset(family, cpu_model)` - dispatches on model suffix (U/H/HS/HX/G/GE)
-3. **Desktop CPU** `_desktop_preset(family, cpu_model)`
-4. **Fallback** `_desktop_standard()`
-
-`RYZEN_FAMILY` lists every known family in release order; `_before(family, ref)` returns True if `family` is earlier than `ref`, used for conditions like "any family before Matisse".
-
-### Adding a built-in preset for a new family
-
-1. Confirm `zenmaster` already supports the family (`zenmaster.runner.is_supported(family)`), if not, that needs adding upstream in `zenmaster` first (opcode table, mailbox addresses, codename resolution).
-2. Add the family to `RYZEN_FAMILY` in `engine/presets.py` at the right position.
-3. Add a branch in `_apu_preset()` / `_desktop_preset()` returning a `Preset` with wattage/current/clock values for that family.
-4. Add the label in `get_preset_label()`.
-
----
-
-## Custom presets (`tuning/custom.py`)
-
-### Storage format
-
-`Assets/custom.json` is a JSON array of preset objects:
-
-```json
-[
-  {
-    "name": "My Preset",
-    "tctl_temp":   {"enabled": true,  "value": 90},
-    "stapm_limit": {"enabled": true,  "value": 25}
-  }
-]
-```
-
-Values are stored in display units (W, A, °C, MHz); `build_args()` applies the conversion (times 1000 for W and A) when generating the arg string. Internally, custom preset names get a `_custom_preset` suffix to distinguish them from built-ins; the UI strips it for display via `display_name()`.
-
-### Field definitions
-
-`FIELD_DEFS` (APU) and `FIELD_DEFS_DT` (desktop) are lists of dicts, one per parameter:
-
-```python
-{
-    "key": "stapm_limit", "label": "STAPM Power Limit", "arg": "--stapm-limit",
-    "unit": "W", "default": 28, "min": 5, "max": 300, "step": 1,
-    "enabled": False, "section": 2, "hint": "...",
-}
-```
-
-Special properties: `scale` (multiply before sending), `signed_co` (negative CO uses `0x100000 - abs(v)`), `ccd`/`core` (per-core CO indices), `choices` (string list; stored value is an index), `nvidia_only`, `check_arg` (alternate arg name for support lookup against `zenmaster.runner.lookup()`), `system_check` (System-section field, shown only when the capability is detected, always false on macOS).
-
-Section titles come from `APU_SECTION_TITLES` / `DT_SECTION_TITLES`. `_supported_field_keys()` filters fields by `zenmaster.runner.lookup()` and `_system_supported()`; `_active_sections()` keeps only sections that still have a visible field, that's what drives the editor's collapsible sections.
-
-### Arg building (`build_args`)
-
-Iterates enabled fields. Special cases: `tctl_temp` on APUs also emits `--chtc-temp`; `oc_clk`/`oc_volt` are emitted twice each plus `--enable-oc --enable-oc`; `--set-coper` packs CCD index, core index and CO value into one 32-bit int; NVIDIA fields collapse into a single `--nvidia-clocks=max,core,mem`; System fields emit their `--sys-*` arg with the choice index.
-
-### Lifecycle
-
-`save_preset()` checks if the preset is currently active; if so, tells the daemon to `apply_saved` so the new values take effect immediately. `delete_preset()` clears config references, disables automations if both AC/battery slots are now empty, and notifies the daemon.
-
----
-
-## Config (`core/config.py`)
-
-`config.py` owns the single `ConfigParser` instance over `Assets/config.ini`. Both processes read it; only the TUI writes it.
-
-```python
-from Assets.core import config as cfg
-
-val = cfg.get("Settings", "Time", "3")     # fallback "" if omitted
-cfg.set_config("Settings", "Time", "5")
-cfg.save()                                  # atomic
-cfg.load()                                  # re-read from disk
-if cfg.is_debug(): ...
-```
-
-Saves are atomic: `atomic_write()` writes a temp file, fsyncs, then `os.replace()`s it over the target.
-
-### Key constants
-
-```python
-cfg.CONFIG_PATH             # <Assets>/config.ini
-cfg.CUSTOM_PRESETS_PATH     # pathlib.Path to custom.json
-cfg.VENV_DIR                # /opt/zentune/venv
-cfg.VENV_PYTHON             # /opt/zentune/venv/bin/python3
-cfg.ZMQ_SOCKET_PATH         # {RUNTIME_DIR}/zentune.sock
-cfg.ZMQ_SOCKET_ADDR         # ipc://{RUNTIME_DIR}/zentune.sock
-cfg.RYZEN_SMU_WIKI_URL      # Linux ryzen_smu install guide
-cfg.MACOS_BACKEND_WIKI_URL  # macOS DirectHW/IOPCIBridge install guide
-cfg.LOCAL_VERSION           # current version string (e.g. "2.0.0")
-cfg.LOCAL_BUILD             # build tag
-```
-
-`RUNTIME_DIR` (from `core/platform.py`) is `/run` on Linux, `/var/run` on macOS. `parse_interval()` clamps the reapply interval to `[MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS]` = `[1, 86400]`. `REQUIRED` documents the keys each section must have.
-
-### Config integrity (`flows/setup.py`)
-
-`check_integrity()` runs at TUI startup:
-- File missing/empty -> run the setup wizard (`needs_setup()` returns True)
-- `Info` section missing or incomplete -> `reset_all()` (deletes `config.ini` and `custom.json`), then wizard
-- Other missing keys -> filled from defaults and saved, no wizard
-
-Adding new config keys in a future version won't wipe settings, missing keys are filled silently.
-
----
-
-## CPU detection (`core/hardware.py`)
-
-`detect()` runs during setup and from Settings -> Re-detect hardware, and calls straight into `zenmaster.hardware`, no daemon round-trip, no external binary:
-
-1. `zenmaster.hardware.detect()` reads `/proc/cpuinfo` on Linux or the CPUID sysctls (`machdep.cpu.*`) on macOS, returning a `CpuInfo` with the CPU name and raw `Family`/`Model`/`Stepping` integers. Stored in `Info.CPU` / `Info.Signature`.
-2. `_compute_codename()` parses those integers back out of the stored signature string, calls `zenmaster.hardware.resolve()` for `(arch, family, type)`, downgrading AMD families with no `zenmaster.runner.is_supported()` match to `Unknown`.
-3. Framework Laptop variant via `_detect_framework_variant()` -> `Info.Variant` (Linux only; always empty on macOS, no DMI table to read).
-4. `cfg.save()`.
-
-| cpu_family | Architecture |
-|---|---|
-| 23 | Zen 1 - Zen 2 |
-| 25 | Zen 3 - Zen 4 |
-| 26 | Zen 5 - Zen 6 |
-
-Some models need the CPU name to disambiguate, family 25 / model 97 is DragonRange if the name contains "HX", otherwise Raphael.
-
-```python
-_DESKTOP_FAMILIES = {"SummitRidge", "PinnacleRidge", "Matisse", "Vermeer", "Raphael", "GraniteRidge"}
-```
-
-`hardware.py` also holds the two backend-availability checks used at TUI startup: `check_ryzen_smu()` (Linux, reads `zenmaster.smu.secure_boot_enabled()` and `module_status()`, both unprivileged) and `check_macos_backend()` (macOS, checks `zenmaster.directhw.is_loaded()` or `zenmaster.iokit.is_available()` plus the `debug=0x144` boot-arg, also unprivileged, no root needed for either check even though the daemon's actual SMU access does need root).
-
----
-
-## TUI (`tui/`)
-
-Built on [Textual](https://textual.textualize.io/). Runs as the normal user, talks to the daemon through `core/ipc.py`.
-
-### App shell (`app.py`)
-
-`ZenTuneApp(App)` loads `app.tcss` and composes a banner, a status line, and a `TabbedContent` with eight `TabPane`s: `home`, `power`, `custom`, `adaptive`, `automations`, `hardware`, `status`, `settings`. Key bindings: `h` Home, `1`-`7` for the other tabs, `?` About, `q` quit.
-
-- `set_interval(1.0, …)` polls daemon status and updates the status line every second; offline daemon shows a one-time warning toast.
-- `_deferred_startup()` runs in a background thread after mount: calls `check_macos_backend()` (macOS) or `check_ryzen_smu()` (Linux), checks for a stale service path, calls `apply_saved` if the daemon has no active preset, and compares daemon version against `cfg.LOCAL_VERSION`. If they differ, fires a warning toast.
-- `_check_size()` hides the banner/tabs and shows a "terminal too small" notice below **50x25**, swaps the full banner for a compact wordmark on narrow terminals.
-- On mount: applies saved theme and pushes `FatalErrorModal`, `SetupWizard`, `StalePathModal`, or a startup update prompt depending on state.
-- A background toast-reaper thread wakes the event loop so notifications dismiss on time.
-
-### Tabs (`tabs/`)
-
-One module per tab. Each is a `VerticalScroll` subclass; `app.py` imports each directly.
-
-- **HomeTab** (`homeView.py`) - live CPU temp/power/clock/usage graphs (`textual-plotext`), iGPU graphs on APUs, and navigation buttons.
-- **PowerTab** (`premadeView.py`) - four preset buttons (Eco/Balance/Performance/Extreme); clicking applies through `helpers.do_apply`. Blocked while Adaptive Mode runs.
-- **CustomEditor** (`customView.py`) - Saved Presets select, name input, Save/Apply/Duplicate/Delete, collapsible sections of field cards (Switch + Input or Select per parameter).
-- **AdaptiveTab** (`adaptiveView.py`) - Save/Duplicate/Delete/Start over collapsible settings; ASUS and NVIDIA sections visible only when that hardware is detected. Tab and Settings toggle both hidden entirely on macOS.
-- **AutomationsTab** (`automationsView.py`) - three Select slots (Battery Charge / Battery Discharge / System Resume). No enable switch; active whenever a slot is set.
-- **HardwareTab** (`infoView.py`) - CPU, memory, cache and battery info, read directly via `core/hardware.py` (no daemon round-trip).
-- **StatusTab** (`statusView.py`) - daemon state, automation slots, adaptive state and SMU output in one panel. Refreshes every second while open, plus a power-source watcher that refreshes on AC/battery flip.
-- **SettingsTab** (`settingsView.py`) - general toggles (ApplyOnStart, AutoStartAdaptive, SoftwareUpdate, Debug), reapply controls, default-tab select, daemon service card (Install/repair, Restart, View logs, Uninstall), hardware/reset card.
-
-### Modals and wizard (`modals.py`, `wizard.py`)
-
-`modals.py`: `AboutModal`, `UpdaterModal`, `UpdateProgressModal`, `SudoModal` (in-app password prompt for `service.prime_sudo`), `ConfirmModal`, `DaemonLogModal`, `HardwareInfoModal`, `FatalErrorModal`, `StalePathModal`. `wizard.py` is the three-step `SetupWizard` (Welcome -> Background daemon -> Detect hardware).
-
-### Helpers (`helpers.py`)
-
-`do_apply()` sends an apply through the daemon, `ensure_sudo()` runs the `SudoModal` flow, `status_line()` / `fetch_status()` build the header, `BANNER` / `WORDMARK` are the ASCII art.
-
----
-
-## Service management (`daemon/service.py`, `systemd.py`, `launchd.py`)
-
-`service.py` holds the shared, platform-agnostic pieces (`sudo_available()`, `prime_sudo()`, `sudo_run()`, `sudo_write_file()`, `ensure_venv()`, `daemon_script()`, `python_bin()`, `manual_start_command()`, `wait_for_daemon()`), then dispatches to the platform backend at import time:
-
-```python
-from Assets.core import platform as plat
-if plat.IS_MACOS:
-    from Assets.daemon import launchd as _backend
-else:
-    from Assets.daemon import systemd as _backend
-```
-
-`systemd.py` and `launchd.py` both expose the same five-function surface, re-exported through `service.py`:
-
-```python
-install_service()      # ensure venv, write unit/plist, enable, start
-uninstall_service()    # stop, disable, remove the unit/plist file
-restart_service()
-regenerate_service()   # rewrite the unit/plist and restart (used when the path is stale)
-service_path_stale()   # True if ExecStart / ProgramArguments no longer matches the current paths
-```
-
-**systemd** (`systemd.py`): unit at `/etc/systemd/system/zentune.service`, `ExecStart={python_bin()} {daemon_script()}`, logs via journald (`Restart=on-failure`, `RestartSec=5`). Written via temp file + `sudo mv`, then `daemon-reload` + `enable --now`.
-
-**launchd** (`launchd.py`): plist at `/Library/LaunchDaemons/com.horizonunix.zentune.plist`, label `com.horizonunix.zentune`, `KeepAlive.SuccessfulExit = false` (relaunch on crash, same intent as systemd's `Restart=on-failure`). `StandardOutPath`/`StandardErrorPath` both point at `/var/log/zentune.log`; `read_logs()` tails that file directly since there's no journald equivalent. Managed with `launchctl bootstrap`/`bootout`/`kickstart -k` against the `system/` domain.
-
-`_ensure_venv()` (in `service.py`) creates `cfg.VENV_DIR` via `python3 -m venv --without-pip`, bootstraps pip via `ensurepip`, installs the packages from `requirements.txt` if they're not importable.
-
-`service_path_stale()` runs at TUI startup (`verify_service_path()`-equivalent logic in `app.py`'s `_deferred_startup()`): if the install moved and the unit's/plist's baked-in paths no longer match, `StalePathModal` prompts for sudo and calls `regenerate_service()` automatically. Systems with neither systemd nor launchd (rare, e.g. some non-systemd Linux distros) get `manual_start_command()` shown instead, both in the wizard and in Settings.
-
----
-
-## Updater (`flows/updater.py`)
-
-Versions are `MAJOR.MINOR.PATCH`; pre-release/build suffixes are stripped before comparison. `_ver_tuple(v)` parses each segment. `get_latest_version()` follows the GitHub `releases/latest` redirect and validates the tag. `check_updates()` retries a few times before giving up.
-
-Beta builds: `is_beta_build()` / `beta_available()` work against the rolling `ZenTune-Beta` tag; "Switch to beta" downloads that release's `ZenTune.zip` asset.
-
-`perform_update()` procedure:
-1. Back up `config.ini` and `custom.json` into the install directory (`config.ini.bak`, `custom.json.bak`)
-2. Download the release zip and extract it to `<install dir>/ZenTune_new/`
-3. `sudo mv` current app dir aside as `<install dir>/src.bak`
-4. `sudo mv` the extracted `ZenTune/` folder into place as the new app dir; on failure `.bak` is moved back
-5. Remove `.bak` and `ZenTune_new/`
-6. Move the config/preset backups into the new `Assets/`
-7. Reinstall `requirements.txt` into the venv (or `--user` if no venv)
-8. Remove the zip
-9. Restart the daemon if the service is running
-
-The caller (the Updater modal) re-execs the TUI (`os.execv`) once `perform_update()` returns `{"ok": True}`. On success the only backups left are the two config files in the install directory.
-
----
-
-## GitHub Actions
-
-### `main.yml`
-
-Manual (`workflow_dispatch`). Reads the version tag from the top entry of `Changelog.md` (repo root), zips `ZenTune/` into `ZenTune.zip`, and, for versions in the `2.0.0`-`2.2.0` range, also assembles a legacy migration relay (`migration/uxtu4linux_relay/` renamed to `UXTU4Linux/` and zipped) for v1.1.0 users still on the old in-app updater. Generates release notes from the changelog section and publishes the GitHub release that `install.sh` downloads.
-
-### `beta.yml`
-
-Also manual. Zips current state, deletes the existing `ZenTune-Beta` release and tag, force-creates the tag at HEAD, publishes a pre-release titled "ZenTune Beta Build". "Switch to beta" downloads from this release.
-
-> Versioning lives in two places that must stay in sync: `LOCAL_VERSION` / `LOCAL_BUILD` in `core/config.py` and the top entry of `Changelog.md`.
-
----
-
-## Contributing
-
-### Code style
-
-- Python 3.10+, type hints on all function signatures
-- Error handling only at system boundaries (user input, IPC, file I/O)
-- No backwards-compatibility shims for removed features
-- Daemon log strings and install instructions are quoted in the wiki; keep them in sync
-
-### Adding a new CPU family - checklist
-
-Opcode-level support (whether the SMU understands a command at all) lives in `zenmaster`, not here. To add a new family:
-
-- [ ] In `zenmaster`: add the family's socket group, command table, and mailbox register addresses (see that project's own docs)
-- [ ] In `zenmaster`: add the `resolve()` / codename branch for the new `(cpu_family, cpu_model)` pair
-- [ ] In ZenTune's `engine/presets.py`: add the family to `RYZEN_FAMILY` at the right position
-- [ ] In ZenTune's `engine/presets.py`: add the `_apu_preset()` / `_desktop_preset()` branch returning wattage/current/clock values for the new family
-- [ ] In ZenTune's `engine/presets.py`: add the label in `get_preset_label()`
-- [ ] Test on a machine that has the CPU (or a spare one someone else can test on)
-
-### Finding cpu_family and cpu_model
-
-```bash
-# Linux
-grep -E "^cpu family|^model" /proc/cpuinfo
-
-# macOS
-sysctl machdep.cpu.family machdep.cpu.model
-```
-
-### Running from source
-
-No build step. Run the TUI directly:
-
-```bash
-python3 ZenTune/zentune.py
-```
-
-Daemon needs root; for development run it by hand:
-
-```bash
-sudo python3 ZenTune/Assets/daemon/daemon.py
-```
-
-Set `Debug = 1` under `[Settings]` (or toggle it in Settings) for DEBUG-level daemon logs; picked up on `reload_config`. The installer puts a release zip at `/opt/zentune/src`, so test working-tree changes by running source directly.
+The second tier is strictly named `Balanced` (matching CLI logs, TUI buttons, and configuration keys). Presets resolve in order:
+1. Specific hardware variant matching (`_variant_preset()`).
+2. APU family matching (`_apu_preset()`).
+3. Desktop processor matching (`_desktop_preset()`).
+4. Fallback baseline profile (`_desktop_standard()`).
